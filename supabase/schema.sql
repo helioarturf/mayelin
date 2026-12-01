@@ -152,6 +152,17 @@ create table if not exists public.financial_records (
   factplus_status text,
   factplus_validated_at timestamptz,
   factplus_message text,
+  tax_rate numeric(5,2) not null default 0.00,
+  tax_exemption_code text default 'M10',
+  currency text not null default 'AOA',
+  client_address text,
+  client_city text,
+  item_code text,
+  quantity numeric(10,2) not null default 1.00,
+  unit_price numeric(14,2),
+  retention_rate numeric(5,2) not null default 0.00,
+  factplus_doc_type text,
+  factplus_observation text,
   created_at timestamptz not null default now()
 );
 
@@ -288,6 +299,17 @@ alter table public.financial_records add column if not exists factplus_reference
 alter table public.financial_records add column if not exists factplus_status text;
 alter table public.financial_records add column if not exists factplus_validated_at timestamptz;
 alter table public.financial_records add column if not exists factplus_message text;
+alter table public.financial_records add column if not exists tax_rate numeric(5,2) not null default 0.00;
+alter table public.financial_records add column if not exists tax_exemption_code text default 'M10';
+alter table public.financial_records add column if not exists currency text not null default 'AOA';
+alter table public.financial_records add column if not exists client_address text;
+alter table public.financial_records add column if not exists client_city text;
+alter table public.financial_records add column if not exists item_code text;
+alter table public.financial_records add column if not exists quantity numeric(10,2) not null default 1.00;
+alter table public.financial_records add column if not exists unit_price numeric(14,2);
+alter table public.financial_records add column if not exists retention_rate numeric(5,2) not null default 0.00;
+alter table public.financial_records add column if not exists factplus_doc_type text;
+alter table public.financial_records add column if not exists factplus_observation text;
 
 -- ============================================================================
 -- Migração incremental para anexos de documentos em circulares escolares
@@ -296,3 +318,88 @@ alter table public.announcements add column if not exists attachment_name text;
 alter table public.announcements add column if not exists attachment_type text;
 alter table public.announcements add column if not exists attachment_size integer;
 alter table public.announcements add column if not exists attachment_data text;
+
+-- ============================================================================
+-- 15. Gestão Financeira: Despesas Operacionais, Folha Salarial & Fornecedores
+-- ============================================================================
+create table if not exists public.financial_expenses (
+  id uuid primary key default gen_random_uuid(),
+  category text not null check (
+    category in (
+      'Folha Salarial & Tias',
+      'Alimentação & Cantina',
+      'Material Pedagógico',
+      'Renda, Água & Energia',
+      'Manutenção & Limpeza',
+      'Impostos & Segurança Social',
+      'Outros Custos'
+    )
+  ),
+  description text not null,
+  supplier_name text not null,
+  supplier_nif text,
+  reference_code text not null,
+  amount numeric(14,2) not null check (amount > 0),
+  payment_method text not null default 'Transferência Bancária (AO06)',
+  expense_date text not null,
+  status text not null default 'Pago' check (status in ('Pago', 'Agendado', 'Pendente')),
+  recorded_by text not null,
+  notes text,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_expenses_date on public.financial_expenses(expense_date);
+alter table public.financial_expenses enable row level security;
+
+-- ============================================================================
+-- 16. Notificações em Tempo Real & Web Push (Portal dos Encarregados)
+-- ============================================================================
+create table if not exists public.portal_notifications (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid references public.portal_users(id) on delete cascade,
+  student_id uuid references public.students(id) on delete set null,
+  financial_record_id uuid references public.financial_records(id) on delete cascade,
+  event_type text not null check (
+    event_type in (
+      'invoice_created',
+      'invoice_status_changed',
+      'invoice_certified',
+      'invoice_canceled'
+    )
+  ),
+  title text not null,
+  body text not null,
+  invoice_number text,
+  invoice_status text,
+  amount numeric(14,2),
+  read boolean not null default false,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_notifications_user_created
+  on public.portal_notifications(user_id, created_at desc);
+alter table public.portal_notifications enable row level security;
+
+create table if not exists public.push_subscriptions (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid references public.portal_users(id) on delete cascade,
+  endpoint text not null unique,
+  p256dh text not null,
+  auth text not null,
+  user_agent text,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_push_subscriptions_user
+  on public.push_subscriptions(user_id);
+alter table public.push_subscriptions enable row level security;
+
+create table if not exists public.portal_config (
+  key text primary key,
+  value jsonb not null,
+  updated_at timestamptz not null default now()
+);
+
+alter table public.portal_config enable row level security;
+
+

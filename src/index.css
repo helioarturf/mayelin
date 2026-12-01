@@ -50,3 +50,32 @@
   background-image: radial-gradient(circle at 10px 10px, rgba(237, 20, 91, 0.04) 2px, transparent 0);
   background-size: 24px 24px;
 }
+
+@media print {
+  body * {
+    visibility: hidden !important;
+  }
+
+  .print-receipt-sheet,
+  .print-receipt-sheet * {
+    visibility: visible !important;
+  }
+
+  .print-receipt-sheet {
+    position: fixed !important;
+    inset: 0 !important;
+    width: 100% !important;
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 24px !important;
+    background: #ffffff !important;
+    box-shadow: none !important;
+    border: none !important;
+    border-radius: 0 !important;
+    z-index: 9999 !important;
+  }
+
+  .print-hide {
+    display: none !important;
+  }
+}

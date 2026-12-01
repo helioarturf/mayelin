@@ -31,19 +31,39 @@ import {
   DoorOpen,
   Paperclip,
   Upload,
-  FileText
+  FileText,
+  Layers,
+  Wallet,
+  TrendingUp,
+  TrendingDown,
+  Trash2,
+  History,
+  Clock,
+  Ban,
+  RotateCcw
 } from 'lucide-react';
 import { formatEducatorName } from '../utils/formatters';
 import {
+  buildFinancialLedgerCsv,
+  buildSaftAoXml,
+  downloadCsvFile,
+  downloadXmlFile,
+  getInvoiceDocTypeCode,
+  getInvoiceDocTypeLabel
+} from '../utils/billingExport';
+import {
+  AdminVapidStatusResponse,
   AnnouncementAttachmentPayload,
   AuthUser,
   DbAnnouncement,
   DbClassroom,
+  DbFinancialExpense,
   DbFinancialRecord,
   DbPickupAuthorization,
   DbStaffMember,
   DbStudent,
   DbVisitAppointment,
+  ExpenseCategory,
   FactPlusStatusResponse,
   FactPlusValidationResponse,
   FactPlusVerifyReferenceResponse,
@@ -58,6 +78,39 @@ interface AdminSchoolDashboardProps {
 }
 
 type AdminSection = 'overview' | 'classes' | 'finance' | 'hr' | 'comms' | 'settings';
+type InvoiceHistoryState = 'pendente' | 'emitida' | 'cancelada';
+
+function getInvoiceHistoryState(record: DbFinancialRecord): InvoiceHistoryState {
+  const fpStatusLower = (record.factplus_status || '').toLowerCase();
+  if (fpStatusLower.includes('anulada') || fpStatusLower.includes('cancelad')) {
+    return 'cancelada';
+  }
+  const isFactPlusCertified =
+    fpStatusLower.includes('certificada') ||
+    (fpStatusLower.includes('validada') && !fpStatusLower.includes('não validada'));
+  if (record.status === 'Liquidado' || isFactPlusCertified) {
+    return 'emitida';
+  }
+  return 'pendente';
+}
+
+function getInvoiceRecordIsoDate(record: DbFinancialRecord): string {
+  const raw = (record.created_at || record.due_date || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(raw)) return raw.slice(0, 10);
+  const ptMatch = raw.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
+  if (ptMatch) return `${ptMatch[3]}-${ptMatch[2]}-${ptMatch[1]}`;
+  const due = (record.due_date || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(due)) return due.slice(0, 10);
+  const duePt = due.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
+  if (duePt) return `${duePt[3]}-${duePt[2]}-${duePt[1]}`;
+  return new Date().toISOString().slice(0, 10);
+}
+
+function formatIsoDatePt(isoDate: string): string {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return isoDate || '—';
+  const [y, m, d] = isoDate.split('-');
+  return `${d}/${m}/${y}`;
+}
 
 export default function AdminSchoolDashboard({
   authToken,
@@ -77,6 +130,8 @@ export default function AdminSchoolDashboard({
   const [classesList, setClassesList] = useState<DbClassroom[]>([]);
   const [studentsList, setStudentsList] = useState<DbStudent[]>([]);
   const [financialRecords, setFinancialRecords] = useState<DbFinancialRecord[]>([]);
+  const [expensesList, setExpensesList] = useState<DbFinancialExpense[]>([]);
+  const [expensesSchemaReady, setExpensesSchemaReady] = useState(true);
   const [staffList, setStaffList] = useState<DbStaffMember[]>([]);
   const [announcementsList, setAnnouncementsList] = useState<DbAnnouncement[]>([]);
   const [appointmentsList, setAppointmentsList] = useState<DbVisitAppointment[]>([]);
@@ -92,14 +147,46 @@ export default function AdminSchoolDashboard({
   // Modals
   const [receiptModalRecord, setReceiptModalRecord] = useState<DbFinancialRecord | null>(null);
   const [saftModalOpen, setSaftModalOpen] = useState(false);
+  const [saftScope, setSaftScope] = useState<'todas' | 'liquidadas' | 'factplus'>('todas');
   const [addClassModalOpen, setAddClassModalOpen] = useState(false);
   const [addStudentModalOpen, setAddStudentModalOpen] = useState(false);
   const [addStaffModalOpen, setAddStaffModalOpen] = useState(false);
   const [addInvoiceModalOpen, setAddInvoiceModalOpen] = useState(false);
+  const [batchInvoiceModalOpen, setBatchInvoiceModalOpen] = useState(false);
+  const [addExpenseModalOpen, setAddExpenseModalOpen] = useState(false);
   const [commsModalOpen, setCommsModalOpen] = useState(false);
+
+  // Finance Sub-tabs & Filters
+  const [financeSubTab, setFinanceSubTab] = useState<'visao' | 'faturas' | 'historico' | 'despesas' | 'inadimplencia'>('visao');
+  const [financeStatusFilter, setFinanceStatusFilter] = useState<'todas' | 'Pendente' | 'Aviso Enviado' | 'Liquidado'>('todas');
+  const [financeClassFilter, setFinanceClassFilter] = useState<string>('todas');
+  const [historyStateFilter, setHistoryStateFilter] = useState<'todos' | InvoiceHistoryState>('todos');
+  const [historyStudentFilter, setHistoryStudentFilter] = useState<string>('todos');
+  const [historyQuery, setHistoryQuery] = useState<string>('');
+  const [historyDateFrom, setHistoryDateFrom] = useState<string>('');
+  const [historyDateTo, setHistoryDateTo] = useState<string>('');
+  const [cancelInvoiceTarget, setCancelInvoiceTarget] = useState<DbFinancialRecord | null>(null);
+  const [cancelInvoiceReason, setCancelInvoiceReason] = useState('');
+  const [cancelingInvoice, setCancelingInvoice] = useState(false);
+  const [expenseCategoryFilter, setExpenseCategoryFilter] = useState<string>('todas');
+  const [expenseStatusFilter, setExpenseStatusFilter] = useState<'todos' | 'Pago' | 'Agendado' | 'Pendente'>('todos');
+
+  // Form: New Expense
+  const todayIsoDate = new Date().toISOString().slice(0, 10);
+  const [expCategory, setExpCategory] = useState<ExpenseCategory>('Folha Salarial & Tias');
+  const [expDescription, setExpDescription] = useState('');
+  const [expSupplierName, setExpSupplierName] = useState('');
+  const [expSupplierNif, setExpSupplierNif] = useState('');
+  const [expAmount, setExpAmount] = useState('');
+  const [expMethod, setExpMethod] = useState('Transferência Bancária (AO06)');
+  const [expDate, setExpDate] = useState(todayIsoDate);
+  const [expStatus, setExpStatus] = useState<'Pago' | 'Agendado' | 'Pendente'>('Pago');
+  const [expNotes, setExpNotes] = useState('');
 
   // FactPlus Validation States
   const [factPlusStatus, setFactPlusStatus] = useState<FactPlusStatusResponse | null>(null);
+  const [vapidStatus, setVapidStatus] = useState<AdminVapidStatusResponse | null>(null);
+  const [vapidBusy, setVapidBusy] = useState(false);
   const [validatingInvoiceId, setValidatingInvoiceId] = useState<string | null>(null);
   const [validationResultModal, setValidationResultModal] = useState<FactPlusValidationResponse | null>(null);
   const [verifyRefModalOpen, setVerifyRefModalOpen] = useState(false);
@@ -134,15 +221,46 @@ export default function AdminSchoolDashboard({
   >('Educadora (Tia)');
 
   // Form: New Invoice
+  const defaultIsoDueDate = (() => {
+    const d = new Date();
+    d.setDate(d.getDate() + 10);
+    return d.toISOString().slice(0, 10);
+  })();
   const [invStudentId, setInvStudentId] = useState('');
   const [invStudentName, setInvStudentName] = useState('');
   const [invGuardianName, setInvGuardianName] = useState('');
   const [invNif, setInvNif] = useState('');
   const [invClassGroup, setInvClassGroup] = useState('');
+  const [invDocPrefix, setInvDocPrefix] = useState<'FT' | 'FR' | 'PP' | 'FE'>('FT');
+  const [invElectronicMode, setInvElectronicMode] = useState(false);
+  const [invInitialStatus, setInvInitialStatus] = useState<'Pendente' | 'Liquidado'>('Pendente');
+  const [invFactPlusDocType, setInvFactPlusDocType] = useState<'factura' | 'factura-recibo' | 'proforma'>('factura');
+  const [invClientAddress, setInvClientAddress] = useState('Luanda, Angola');
+  const [invClientCity, setInvClientCity] = useState('Luanda');
+  const [invClientEmail, setInvClientEmail] = useState('');
+  const [invItemCode, setInvItemCode] = useState('PROP-EDU');
+  const [invQuantity, setInvQuantity] = useState('1');
+  const [invCurrency, setInvCurrency] = useState<'AOA' | 'USD' | 'EUR'>('AOA');
+  const [invTaxRate, setInvTaxRate] = useState<number>(0);
+  const [invTaxExemptionCode, setInvTaxExemptionCode] = useState('M10');
+  const [invRetentionRate, setInvRetentionRate] = useState<number>(0);
+  const [invObservation, setInvObservation] = useState('');
   const [invDescription, setInvDescription] = useState('Mensalidade Escolar');
   const [invAmount, setInvAmount] = useState('150000');
   const [invMethod, setInvMethod] = useState('Multicaixa Express (MCX)');
-  const [invDueDate, setInvDueDate] = useState(new Date().toLocaleDateString('pt-PT'));
+  const [invDueDate, setInvDueDate] = useState(defaultIsoDueDate);
+
+  // Form: Batch Monthly Tuition
+  const defaultMonthDesc = (() => {
+    const label = new Date().toLocaleDateString('pt-PT', { month: 'long', year: 'numeric' });
+    return `Mensalidade ${label.charAt(0).toUpperCase()}${label.slice(1)}`;
+  })();
+  const [batchClassFilter, setBatchClassFilter] = useState('todas');
+  const [batchDocPrefix, setBatchDocPrefix] = useState<'FT' | 'FR' | 'PP' | 'FE'>('FT');
+  const [batchDescription, setBatchDescription] = useState(defaultMonthDesc);
+  const [batchAmount, setBatchAmount] = useState('150000');
+  const [batchMethod, setBatchMethod] = useState('Multicaixa Express (MCX)');
+  const [batchDueDate, setBatchDueDate] = useState(defaultIsoDueDate);
 
   // Form: New Announcement
   const [annTitle, setAnnTitle] = useState('');
@@ -159,19 +277,25 @@ export default function AdminSchoolDashboard({
     setLoading(true);
     setLoadError(null);
     try {
-      const [data, fpStatus] = await Promise.all([
+      const [data, fpStatus, pushVapidStatus] = await Promise.all([
         portalApi.getAdminOverview(authToken),
-        portalApi.getFactPlusStatus(authToken).catch(() => null)
+        portalApi.getFactPlusStatus(authToken).catch(() => null),
+        portalApi.getAdminVapidStatus(authToken).catch(() => null)
       ]);
       setClassesList(data.classrooms);
       setStudentsList(data.students);
       setFinancialRecords(data.financialRecords);
+      setExpensesList(data.expenses ?? []);
+      setExpensesSchemaReady(data.expensesSchemaReady !== false);
       setStaffList(data.staffList);
       setAnnouncementsList(data.announcements);
       setAppointmentsList(data.appointments);
       setPickupAuthorizations(data.pickupAuthorizations);
       if (fpStatus) {
         setFactPlusStatus(fpStatus);
+      }
+      if (pushVapidStatus) {
+        setVapidStatus(pushVapidStatus);
       }
 
       if (data.classrooms.length > 0 && !studentClassroom) {
@@ -190,6 +314,29 @@ export default function AdminSchoolDashboard({
     loadOverview();
   }, [loadOverview]);
 
+  const handleGenerateVapidKeys = async (rotate = false) => {
+    setVapidBusy(true);
+    try {
+      const res = await portalApi.generateAdminVapidKeys(authToken, rotate);
+      setVapidStatus(res);
+      showToast(
+        rotate
+          ? 'Novas chaves VAPID geradas e atualizadas na tabela portal_config.'
+          : res.created
+          ? 'Chaves VAPID geradas e guardadas na tabela portal_config do Supabase.'
+          : 'Chaves VAPID verificadas e ativas na tabela portal_config.'
+      );
+    } catch (err) {
+      showToast(
+        err instanceof Error
+          ? err.message
+          : 'Erro ao gerar chaves VAPID na tabela portal_config.'
+      );
+    } finally {
+      setVapidBusy(false);
+    }
+  };
+
   // Real Aggregated Metrics
   const metrics = useMemo(() => {
     const totalStudents = studentsList.length;
@@ -204,6 +351,13 @@ export default function AdminSchoolDashboard({
     const totalPending = Math.max(0, totalBilled - totalPaid);
     const paidPct = totalBilled > 0 ? Math.round((totalPaid / totalBilled) * 100) : 0;
     const pendingCount = financialRecords.filter((r) => r.status !== 'Liquidado').length;
+    const totalExpensesPaid = expensesList
+      .filter((e) => e.status === 'Pago')
+      .reduce((acc, e) => acc + Number(e.amount || 0), 0);
+    const totalExpensesCommitted = expensesList
+      .filter((e) => e.status !== 'Pago')
+      .reduce((acc, e) => acc + Number(e.amount || 0), 0);
+    const netCashBalance = totalPaid - totalExpensesPaid;
     const pendingPickups = pickupAuthorizations.filter((p) => p.status === 'Pendente').length;
     const pendingAppointments = appointmentsList.filter((a) => a.status === 'Agendada').length;
 
@@ -218,10 +372,13 @@ export default function AdminSchoolDashboard({
       totalPending,
       paidPct,
       pendingCount,
+      totalExpensesPaid,
+      totalExpensesCommitted,
+      netCashBalance,
       pendingPickups,
       pendingAppointments
     };
-  }, [studentsList, classesList, staffList, financialRecords, pickupAuthorizations, appointmentsList]);
+  }, [studentsList, classesList, staffList, financialRecords, expensesList, pickupAuthorizations, appointmentsList]);
 
   // Search Filters
   const filteredClasses = useMemo(() => {
@@ -247,16 +404,224 @@ export default function AdminSchoolDashboard({
   }, [studentsList, searchQuery]);
 
   const filteredFinance = useMemo(() => {
-    if (!searchQuery.trim()) return financialRecords;
-    const q = searchQuery.toLowerCase();
-    return financialRecords.filter(
-      (f) =>
+    const q = searchQuery.trim().toLowerCase();
+    return financialRecords.filter((f) => {
+      if (financeStatusFilter !== 'todas' && f.status !== financeStatusFilter) return false;
+      if (financeClassFilter !== 'todas' && f.class_group !== financeClassFilter) return false;
+      if (!q) return true;
+      return (
         f.student_name.toLowerCase().includes(q) ||
         f.guardian_name.toLowerCase().includes(q) ||
         f.nif.includes(q) ||
-        f.invoice_number.toLowerCase().includes(q)
-    );
-  }, [financialRecords, searchQuery]);
+        f.invoice_number.toLowerCase().includes(q) ||
+        f.description.toLowerCase().includes(q)
+      );
+    });
+  }, [financialRecords, searchQuery, financeStatusFilter, financeClassFilter]);
+
+  const historyStudentOptions = useMemo(() => {
+    const names = new Set<string>();
+    for (const st of studentsList) {
+      if (st.name.trim()) names.add(st.name.trim());
+    }
+    for (const rec of financialRecords) {
+      if (rec.student_name.trim()) names.add(rec.student_name.trim());
+    }
+    return Array.from(names).sort((a, b) => a.localeCompare(b, 'pt'));
+  }, [studentsList, financialRecords]);
+
+  const historyInvoicesAll = useMemo(() => {
+    return financialRecords
+      .map((record) => ({
+        record,
+        historyState: getInvoiceHistoryState(record),
+        isoDate: getInvoiceRecordIsoDate(record)
+      }))
+      .sort((a, b) => {
+        const tA = new Date(a.record.created_at || a.isoDate).getTime() || 0;
+        const tB = new Date(b.record.created_at || b.isoDate).getTime() || 0;
+        return tB - tA;
+      });
+  }, [financialRecords]);
+
+  const historyCounts = useMemo(() => {
+    let pendente = 0;
+    let emitida = 0;
+    let cancelada = 0;
+    for (const item of historyInvoicesAll) {
+      if (item.historyState === 'pendente') pendente += 1;
+      else if (item.historyState === 'emitida') emitida += 1;
+      else cancelada += 1;
+    }
+    return {
+      todos: historyInvoicesAll.length,
+      pendente,
+      emitida,
+      cancelada
+    };
+  }, [historyInvoicesAll]);
+
+  const filteredHistoryInvoices = useMemo(() => {
+    const q = (historyQuery.trim() || searchQuery.trim()).toLowerCase();
+    return historyInvoicesAll.filter(({ record, historyState, isoDate }) => {
+      if (historyStateFilter !== 'todos' && historyState !== historyStateFilter) return false;
+      if (historyStudentFilter !== 'todos' && record.student_name.trim() !== historyStudentFilter) {
+        return false;
+      }
+      if (historyDateFrom && isoDate < historyDateFrom) return false;
+      if (historyDateTo && isoDate > historyDateTo) return false;
+      if (!q) return true;
+      return (
+        record.student_name.toLowerCase().includes(q) ||
+        record.guardian_name.toLowerCase().includes(q) ||
+        record.invoice_number.toLowerCase().includes(q) ||
+        record.nif.toLowerCase().includes(q) ||
+        record.description.toLowerCase().includes(q) ||
+        (record.factplus_reference || '').toLowerCase().includes(q)
+      );
+    });
+  }, [
+    historyInvoicesAll,
+    historyStateFilter,
+    historyStudentFilter,
+    historyQuery,
+    searchQuery,
+    historyDateFrom,
+    historyDateTo
+  ]);
+
+  const filteredHistoryStats = useMemo(() => {
+    let totalAmount = 0;
+    let emitidaAmount = 0;
+    let pendenteAmount = 0;
+    let canceladaAmount = 0;
+    let emitidaCount = 0;
+    let pendenteCount = 0;
+    let canceladaCount = 0;
+
+    for (const { record, historyState } of filteredHistoryInvoices) {
+      const amt = Number(record.amount || 0);
+      totalAmount += amt;
+      if (historyState === 'emitida') {
+        emitidaAmount += amt;
+        emitidaCount += 1;
+      } else if (historyState === 'pendente') {
+        pendenteAmount += amt;
+        pendenteCount += 1;
+      } else {
+        canceladaAmount += amt;
+        canceladaCount += 1;
+      }
+    }
+
+    return {
+      totalCount: filteredHistoryInvoices.length,
+      totalAmount,
+      emitidaCount,
+      emitidaAmount,
+      pendenteCount,
+      pendenteAmount,
+      canceladaCount,
+      canceladaAmount
+    };
+  }, [filteredHistoryInvoices]);
+
+  const certifiedInvoicesCount = useMemo(
+    () =>
+      financialRecords.filter(
+        (f) => f.factplus_status?.includes('Certificada') || f.factplus_status?.includes('Validada')
+      ).length,
+    [financialRecords]
+  );
+
+  const saftFilteredRecords = useMemo(() => {
+    if (saftScope === 'liquidadas') {
+      return financialRecords.filter((r) => r.status === 'Liquidado');
+    }
+    if (saftScope === 'factplus') {
+      return financialRecords.filter(
+        (r) => r.factplus_status?.includes('Certificada') || r.factplus_status?.includes('Validada')
+      );
+    }
+    return financialRecords;
+  }, [financialRecords, saftScope]);
+
+  const filteredExpenses = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return expensesList.filter((e) => {
+      if (expenseCategoryFilter !== 'todas' && e.category !== expenseCategoryFilter) return false;
+      if (expenseStatusFilter !== 'todos' && e.status !== expenseStatusFilter) return false;
+      if (!q) return true;
+      return (
+        e.description.toLowerCase().includes(q) ||
+        e.supplier_name.toLowerCase().includes(q) ||
+        e.reference_code.toLowerCase().includes(q) ||
+        e.category.toLowerCase().includes(q)
+      );
+    });
+  }, [expensesList, searchQuery, expenseCategoryFilter, expenseStatusFilter]);
+
+  const expensesByCategory = useMemo(() => {
+    const grouped = new Map<string, number>();
+    let grandTotal = 0;
+    for (const e of expensesList) {
+      const amt = Number(e.amount || 0);
+      grandTotal += amt;
+      grouped.set(e.category, (grouped.get(e.category) || 0) + amt);
+    }
+    return Array.from(grouped.entries())
+      .map(([category, total]) => ({
+        category,
+        total,
+        pct: grandTotal > 0 ? Math.round((total / grandTotal) * 100) : 0
+      }))
+      .sort((a, b) => b.total - a.total);
+  }, [expensesList]);
+
+  const classroomFinancialSummary = useMemo(() => {
+    const groups = new Map<string, { name: string; enrolled: number; billed: number; paid: number; pending: number }>();
+    for (const c of classesList) {
+      groups.set(c.name, { name: c.name, enrolled: c.enrolled || 0, billed: 0, paid: 0, pending: 0 });
+    }
+    for (const rec of financialRecords) {
+      const key = rec.class_group || 'Outras / Avulso';
+      const entry = groups.get(key) || { name: key, enrolled: 0, billed: 0, paid: 0, pending: 0 };
+      const amt = Number(rec.amount || 0);
+      entry.billed += amt;
+      if (rec.status === 'Liquidado') {
+        entry.paid += amt;
+      } else {
+        entry.pending += amt;
+      }
+      groups.set(key, entry);
+    }
+    return Array.from(groups.values()).map((row) => ({
+      ...row,
+      collectionPct: row.billed > 0 ? Math.round((row.paid / row.billed) * 100) : 0
+    }));
+  }, [classesList, financialRecords]);
+
+  const collectionsQueue = useMemo(() => {
+    const parseDue = (raw: string): Date | null => {
+      const trimmed = (raw || '').trim();
+      const pt = trimmed.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+      if (pt) return new Date(Number(pt[3]), Number(pt[2]) - 1, Number(pt[1]));
+      const iso = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})/);
+      if (iso) return new Date(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3]));
+      return null;
+    };
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+
+    return financialRecords
+      .filter((r) => r.status !== 'Liquidado')
+      .map((r) => {
+        const due = parseDue(r.due_date);
+        const diffDays = due ? Math.floor((today.getTime() - due.getTime()) / (1000 * 60 * 60 * 24)) : 0;
+        return { record: r, daysOverdue: diffDays };
+      })
+      .sort((a, b) => b.daysOverdue - a.daysOverdue);
+  }, [financialRecords]);
 
   const filteredStaff = useMemo(() => {
     if (!searchQuery.trim()) return staffList;
@@ -381,33 +746,129 @@ export default function AdminSchoolDashboard({
 
   const handleCreateInvoice = async (e: React.FormEvent) => {
     e.preventDefault();
-    const numericAmount = Number(invAmount);
-    if (!invStudentName.trim() || !invGuardianName.trim() || !Number.isFinite(numericAmount) || numericAmount <= 0) {
+    const unitPriceNum = Number(invAmount);
+    const qtyNum = Math.max(1, Number(invQuantity) || 1);
+    const totalAmount = Math.round(unitPriceNum * qtyNum * (1 + invTaxRate / 100) * 100) / 100;
+    if (!invStudentName.trim() || !invGuardianName.trim() || !Number.isFinite(unitPriceNum) || unitPriceNum <= 0) {
       return;
     }
+    const cleanNif = invNif.trim() ? invNif.replace(/\s+/g, '') : '999999999';
+    if (!/^(999999999|\d{9,10})$/.test(cleanNif)) {
+      showToast('NIF inválido. Utilize 9 ou 10 dígitos ou 999999999 (Consumidor Final).');
+      return;
+    }
+
     setSubmitting(true);
     try {
-      const { record } = await portalApi.createFinancialRecord(authToken, {
+      const effectivePrefix = invElectronicMode ? 'FE' : invDocPrefix;
+      const effectiveStatus = invElectronicMode
+        ? invFactPlusDocType === 'factura-recibo'
+          ? 'Liquidado'
+          : invInitialStatus
+        : invDocPrefix === 'FR'
+        ? 'Liquidado'
+        : 'Pendente';
+
+      const { record, factplusValidation } = await portalApi.createFinancialRecord(authToken, {
         studentId: invStudentId || undefined,
         studentName: invStudentName.trim(),
         guardianName: invGuardianName.trim(),
-        nif: invNif.trim() || '999999999',
+        nif: cleanNif,
         classGroup: invClassGroup.trim() || 'Creche Mayelin',
         description: invDescription.trim() || 'Mensalidade Escolar',
-        amount: numericAmount,
+        amount: totalAmount,
         paymentMethod: invMethod,
-        dueDate: invDueDate.trim() || new Date().toLocaleDateString('pt-PT'),
-        status: 'Pendente'
+        dueDate: invDueDate.trim() || defaultIsoDueDate,
+        status: effectiveStatus,
+        docPrefix: effectivePrefix,
+        electronicMode: invElectronicMode,
+        taxRate: invTaxRate,
+        taxExemptionCode: invTaxRate === 0 ? invTaxExemptionCode : undefined,
+        currency: invCurrency,
+        clientAddress: invClientAddress.trim() || 'Luanda, Angola',
+        clientCity: invClientCity.trim() || 'Luanda',
+        clientEmail: invClientEmail.trim() || undefined,
+        itemCode: invItemCode.trim() || 'PROP-EDU',
+        quantity: qtyNum,
+        unitPrice: unitPriceNum,
+        retentionRate: invRetentionRate,
+        factplusDocType: invElectronicMode ? invFactPlusDocType : undefined,
+        observation: invObservation.trim() || undefined
       });
       setFinancialRecords((prev) => [record, ...prev]);
       setInvStudentId('');
       setInvStudentName('');
       setInvGuardianName('');
       setInvNif('');
+      setInvDocPrefix('FT');
+      setInvElectronicMode(false);
+      setInvInitialStatus('Pendente');
+      setInvFactPlusDocType('factura');
+      setInvClientAddress('Luanda, Angola');
+      setInvClientCity('Luanda');
+      setInvClientEmail('');
+      setInvItemCode('PROP-EDU');
+      setInvQuantity('1');
+      setInvCurrency('AOA');
+      setInvTaxRate(0);
+      setInvTaxExemptionCode('M10');
+      setInvRetentionRate(0);
+      setInvObservation('');
       setAddInvoiceModalOpen(false);
-      showToast(`Fatura ${record.invoice_number} emitida e gravada no Supabase!`);
+      if (factplusValidation) {
+        setValidationResultModal(factplusValidation);
+        if (factplusValidation.valid) {
+          showToast(
+            `Fatura Eletrónica ${record.invoice_number} certificada na FactPlus (${factplusValidation.reference || 'OK'})!`
+          );
+        } else {
+          showToast(
+            `Fatura Eletrónica ${record.invoice_number} emitida! ${factplusValidation.message}`
+          );
+        }
+      } else {
+        showToast(`Documento ${record.invoice_number} emitido e gravado com sucesso!`);
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Erro ao emitir fatura.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleBatchCreateInvoices = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const numericAmount = Number(batchAmount);
+    if (!batchDescription.trim() || !Number.isFinite(numericAmount) || numericAmount <= 0) {
+      showToast('Indique uma descrição e valor válidos para o lote.');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const result = await portalApi.createBatchFinancialRecords(authToken, {
+        classroomName: batchClassFilter,
+        description: batchDescription.trim(),
+        amount: numericAmount,
+        paymentMethod: batchMethod,
+        dueDate: batchDueDate.trim() || defaultIsoDueDate,
+        docPrefix: batchDocPrefix,
+        electronicMode: batchDocPrefix === 'FE'
+      });
+      if (result.records.length > 0) {
+        setFinancialRecords((prev) => [...result.records, ...prev]);
+      }
+      setBatchInvoiceModalOpen(false);
+      if (result.createdCount === 0) {
+        showToast(`Nenhuma nova fatura emitida (${result.skippedCount} criança(s) já faturadas para "${batchDescription.trim()}").`);
+      } else {
+        showToast(
+          `${result.createdCount} fatura(s) emitida(s) em lote${
+            result.skippedCount > 0 ? ` • ${result.skippedCount} já existente(s) ignorada(s)` : ''
+          }.`
+        );
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Erro ao emitir faturação em lote.');
     } finally {
       setSubmitting(false);
     }
@@ -421,6 +882,110 @@ export default function AdminSchoolDashboard({
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Erro ao atualizar fatura.');
     }
+  };
+
+  const handleSendInvoiceReminder = async (record: DbFinancialRecord) => {
+    try {
+      const { record: updated } = await portalApi.updateFinancialStatus(authToken, record.id, 'Aviso Enviado');
+      setFinancialRecords((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+      showToast(`Aviso de cobrança registado para ${updated.invoice_number}.`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Erro ao registar aviso de pagamento.');
+    }
+  };
+
+  const handleConfirmCancelInvoice = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cancelInvoiceTarget) return;
+    setCancelingInvoice(true);
+    try {
+      const res = await portalApi.cancelInvoiceFactPlus(
+        authToken,
+        cancelInvoiceTarget.id,
+        cancelInvoiceReason.trim() || undefined
+      );
+      setFinancialRecords((prev) =>
+        prev.map((r) => (r.id === res.record.id ? res.record : r))
+      );
+      showToast(`Fatura ${res.record.invoice_number} marcada como cancelada.`);
+      setCancelInvoiceTarget(null);
+      setCancelInvoiceReason('');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Erro ao cancelar fatura.');
+    } finally {
+      setCancelingInvoice(false);
+    }
+  };
+
+  const handleExportHistoryCsv = () => {
+    const recordsOnly = filteredHistoryInvoices.map((item) => item.record);
+    const csv = buildFinancialLedgerCsv(recordsOnly, []);
+    const tag = new Date().toISOString().slice(0, 10);
+    downloadCsvFile(`Historico_Faturas_Mayelin_${tag}.csv`, csv);
+    showToast(`Histórico exportado (${recordsOnly.length} fatura(s)) em CSV!`);
+  };
+
+  const handleCreateExpense = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const numericAmount = Number(expAmount);
+    if (!expDescription.trim() || !expSupplierName.trim() || !Number.isFinite(numericAmount) || numericAmount <= 0) {
+      showToast('Preencha descrição, fornecedor/colaborador e valor superior a zero.');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const { expense } = await portalApi.createExpense(authToken, {
+        category: expCategory,
+        description: expDescription.trim(),
+        supplierName: expSupplierName.trim(),
+        supplierNif: expSupplierNif.trim() || undefined,
+        amount: numericAmount,
+        paymentMethod: expMethod,
+        expenseDate: expDate || todayIsoDate,
+        status: expStatus,
+        notes: expNotes.trim() || undefined
+      });
+      setExpensesList((prev) => [expense, ...prev]);
+      setExpensesSchemaReady(true);
+      setExpDescription('');
+      setExpSupplierName('');
+      setExpSupplierNif('');
+      setExpAmount('');
+      setExpNotes('');
+      setAddExpenseModalOpen(false);
+      showToast(`Despesa ${expense.reference_code} registada com sucesso!`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Erro ao registar despesa.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleToggleExpenseStatus = async (expense: DbFinancialExpense, nextStatus: 'Pago' | 'Pendente') => {
+    try {
+      const { expense: updated } = await portalApi.updateExpenseStatus(authToken, expense.id, nextStatus);
+      setExpensesList((prev) => prev.map((e) => (e.id === updated.id ? updated : e)));
+      showToast(`Despesa ${updated.reference_code} atualizada para "${nextStatus}".`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Erro ao atualizar estado da despesa.');
+    }
+  };
+
+  const handleDeleteExpense = async (expense: DbFinancialExpense) => {
+    try {
+      await portalApi.deleteExpense(authToken, expense.id);
+      setExpensesList((prev) => prev.filter((e) => e.id !== expense.id));
+      showToast(`Despesa ${expense.reference_code} removida.`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Erro ao remover despesa.');
+    }
+  };
+
+  const handleExportFinanceCsv = () => {
+    const csv = buildFinancialLedgerCsv(financialRecords, expensesList);
+    const monthTag = new Date().toISOString().slice(0, 7);
+    downloadCsvFile(`Gestao_Financeira_Mayelin_${monthTag}.csv`, csv);
+    showToast('Mapa financeiro (Receitas & Despesas) exportado em CSV!');
   };
 
   const handleValidateFactPlus = async (record: DbFinancialRecord) => {
@@ -950,14 +1515,14 @@ export default function AdminSchoolDashboard({
 
                     <div className="bg-white p-4 sm:p-5 rounded-xl border border-[#eee0d6]">
                       <div className="flex items-center justify-between text-xs font-bold text-[#5c3f42]">
-                        <span>Faturação Registada</span>
+                        <span>Tesouraria & Receitas</span>
                         <DollarSign className="w-4 h-4 text-emerald-700" />
                       </div>
                       <p className="text-2xl font-extrabold font-['Quicksand'] tabular-nums text-[#211a14] mt-2 truncate">
-                        Kz {metrics.totalBilled.toLocaleString('pt-PT')}
+                        Kz {metrics.totalPaid.toLocaleString('pt-PT')}
                       </p>
                       <p className="text-xs text-emerald-700 font-semibold mt-1.5 tabular-nums">
-                        {metrics.paidPct}% liquidado · {metrics.pendingCount} pendentes
+                        {metrics.paidPct}% cobrado · Saldo: Kz {metrics.netCashBalance.toLocaleString('pt-PT')}
                       </p>
                     </div>
 
@@ -1205,6 +1770,21 @@ export default function AdminSchoolDashboard({
 
                           <button
                             type="button"
+                            onClick={() => {
+                              setActiveSection('finance');
+                              setFinanceSubTab('historico');
+                            }}
+                            className="w-full px-5 py-3 text-left text-xs font-bold text-[#211a14] hover:bg-[#fff8f5] flex items-center justify-between transition-colors cursor-pointer"
+                          >
+                            <span className="flex items-center gap-2.5">
+                              <History className="w-4 h-4 text-[#00a6c0]" />
+                              <span>Histórico de Faturas ({financialRecords.length})</span>
+                            </span>
+                            <ArrowUpRight className="w-3.5 h-3.5 text-[#8c6b6d]" />
+                          </button>
+
+                          <button
+                            type="button"
                             onClick={() => setSaftModalOpen(true)}
                             className="w-full px-5 py-3 text-left text-xs font-bold text-[#211a14] hover:bg-[#fff8f5] flex items-center justify-between transition-colors cursor-pointer"
                           >
@@ -1368,197 +1948,1284 @@ export default function AdminSchoolDashboard({
                 </div>
               )}
 
-              {/* SECÇÃO 3: GESTÃO FINANCEIRA */}
+              {/* SECÇÃO 3: GESTÃO FINANCEIRA INTEGRADA */}
               {activeSection === 'finance' && (
-                <div className="space-y-4 animate-in fade-in duration-150">
+                <div className="space-y-5 animate-in fade-in duration-150">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div>
-                      <h3 className="text-base font-bold font-['Quicksand'] text-[#211a14]">
-                        Gestão Financeira & Faturação em Kwanza (Kz)
+                      <h3 className="text-base sm:text-lg font-extrabold font-['Quicksand'] text-[#211a14]">
+                        Gestão Financeira & Tesouraria Escolar (Kz)
                       </h3>
                       <p className="text-xs text-[#5c3f42]">
-                        Controlo de propinas, referências Multicaixa Express e validação fiscal FactPlus (AGT)
+                        Receitas de propinas, despesas operacionais e folha salarial, controlo de atrasos, SAF-T (AO) e FactPlus
                       </p>
                     </div>
 
                     <div className="flex items-center gap-2 flex-wrap">
                       <button
                         type="button"
-                        onClick={() => {
-                          setVerifyRefResult(null);
-                          setVerifyRefInput('');
-                          setVerifyRefRecordId('');
-                          setVerifyRefModalOpen(true);
-                        }}
-                        className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-white border border-[#eee0d6] hover:bg-[#fff8f5] text-[#211a14] font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+                        onClick={handleExportFinanceCsv}
+                        className="min-h-[38px] px-3 py-1.5 rounded-xl bg-white border border-[#eee0d6] hover:bg-[#fff8f5] text-[#211a14] font-bold text-xs flex items-center gap-1.5 cursor-pointer"
                       >
-                        <ShieldCheck className="w-3.5 h-3.5 text-[#00a6c0]" />
-                        <span>Validar por Referência</span>
+                        <Download className="w-3.5 h-3.5 text-[#5c3f42]" />
+                        <span>Exportar CSV</span>
                       </button>
 
                       <button
                         type="button"
                         onClick={() => setSaftModalOpen(true)}
-                        className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#faebe1] hover:bg-[#f4e6db] text-[#5c3f42] font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+                        className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#faebe1] hover:bg-[#f4e6db] text-[#5c3f42] font-bold text-xs flex items-center gap-1.5 cursor-pointer"
                       >
                         <FileSpreadsheet className="w-3.5 h-3.5" />
-                        <span>Exportar SAF-T (AO)</span>
+                        <span>SAF-T (AO)</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setAddExpenseModalOpen(true)}
+                        className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#211a14] hover:bg-[#382b22] text-white font-bold text-xs flex items-center gap-1.5 shadow-sm cursor-pointer"
+                      >
+                        <TrendingDown className="w-3.5 h-3.5 text-amber-400" />
+                        <span>Registar Despesa</span>
                       </button>
 
                       <button
                         type="button"
                         onClick={() => setAddInvoiceModalOpen(true)}
-                        className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#ed145b] hover:bg-pink-600 text-white font-bold text-xs flex items-center gap-1.5 shadow-sm cursor-pointer"
+                        className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#ed145b] hover:bg-pink-600 text-white font-bold text-xs flex items-center gap-1.5 shadow-sm cursor-pointer"
                       >
                         <Plus className="w-3.5 h-3.5" />
-                        <span>Emitir Fatura (Kz)</span>
+                        <span>Emitir Fatura</span>
                       </button>
                     </div>
                   </div>
 
-                  {/* Estado da Integração FactPlus */}
-                  <div
-                    className={`rounded-xl border px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs ${
-                      factPlusStatus?.configured
-                        ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
-                        : 'bg-amber-50/80 border-amber-200 text-amber-900'
-                    }`}
-                  >
-                    <div className="flex items-start sm:items-center gap-2.5">
-                      {factPlusStatus?.configured ? (
-                        <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5 sm:mt-0" />
-                      ) : (
-                        <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5 sm:mt-0" />
-                      )}
-                      <div>
-                        <p className="font-bold">
-                          {factPlusStatus?.configured
-                            ? 'API FactPlus (Angola AGT) ligada no servidor'
-                            : 'Pré-validação AGT ativa • Chave FactPlus ainda não configurada no servidor'}
-                        </p>
-                        <p className="text-[11px] opacity-85">
-                          {factPlusStatus?.configured
-                            ? `Endpoint ativo: ${factPlusStatus.apiUrl} • Clique em "Validar FactPlus" em qualquer fatura para certificar ou consultar.`
-                            : 'Para certificação online na FactPlus, adicione a variável secreta FACTPLUS_API_KEY nas definições do ambiente do servidor.'}
-                        </p>
+                  {/* Painel Estratégico de Tesouraria (4 KPIs) */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                    <div className="bg-white rounded-2xl border border-[#eee0d6] p-4 shadow-xs">
+                      <div className="flex items-center justify-between text-[11px] font-bold text-[#8c6b6d]">
+                        <span>Receitas Liquidadas</span>
+                        <TrendingUp className="w-4 h-4 text-emerald-600" />
                       </div>
+                      <span className="text-lg font-extrabold text-emerald-700 tabular-nums block mt-1">
+                        Kz {metrics.totalPaid.toLocaleString('pt-PT')}
+                      </span>
+                      <span className="text-[11px] text-[#5c3f42]">
+                        {metrics.paidPct}% de Kz {metrics.totalBilled.toLocaleString('pt-PT')} faturados
+                      </span>
+                    </div>
+
+                    <div className="bg-white rounded-2xl border border-[#eee0d6] p-4 shadow-xs">
+                      <div className="flex items-center justify-between text-[11px] font-bold text-[#8c6b6d]">
+                        <span>Contas a Receber</span>
+                        <CreditCard className="w-4 h-4 text-amber-600" />
+                      </div>
+                      <span className="text-lg font-extrabold text-amber-700 tabular-nums block mt-1">
+                        Kz {metrics.totalPending.toLocaleString('pt-PT')}
+                      </span>
+                      <span className="text-[11px] text-[#5c3f42]">
+                        {metrics.pendingCount} fatura(s) pendentes ou em aviso
+                      </span>
+                    </div>
+
+                    <div className="bg-white rounded-2xl border border-[#eee0d6] p-4 shadow-xs">
+                      <div className="flex items-center justify-between text-[11px] font-bold text-[#8c6b6d]">
+                        <span>Despesas & Folha (Saídas)</span>
+                        <TrendingDown className="w-4 h-4 text-[#ed145b]" />
+                      </div>
+                      <span className="text-lg font-extrabold text-[#211a14] tabular-nums block mt-1">
+                        Kz {metrics.totalExpensesPaid.toLocaleString('pt-PT')}
+                      </span>
+                      <span className="text-[11px] text-[#5c3f42]">
+                        {expensesList.length} lançamento(s) · Kz {metrics.totalExpensesCommitted.toLocaleString('pt-PT')} por pagar
+                      </span>
+                    </div>
+
+                    <div className="bg-white rounded-2xl border border-[#eee0d6] p-4 shadow-xs">
+                      <div className="flex items-center justify-between text-[11px] font-bold text-[#8c6b6d]">
+                        <span>Saldo Líquido de Caixa</span>
+                        <Wallet className="w-4 h-4 text-[#00a6c0]" />
+                      </div>
+                      <span
+                        className={`text-lg font-extrabold tabular-nums block mt-1 ${
+                          metrics.netCashBalance >= 0 ? 'text-emerald-700' : 'text-rose-700'
+                        }`}
+                      >
+                        Kz {metrics.netCashBalance.toLocaleString('pt-PT')}
+                      </span>
+                      <span className="text-[11px] text-[#5c3f42]">
+                        {certifiedInvoicesCount} / {financialRecords.length} certificadas FactPlus
+                      </span>
                     </div>
                   </div>
 
-                  <div className="bg-white rounded-2xl border border-[#eee0d6] overflow-hidden shadow-xs">
-                    {filteredFinance.length === 0 ? (
-                      <div className="p-8 text-center text-xs text-[#5c3f42]">
-                        Nenhum lançamento financeiro registado ainda.
+                  {/* Navegação por Sub-módulos da Gestão Financeira */}
+                  <div className="bg-white rounded-2xl border border-[#eee0d6] p-1.5 flex items-center gap-1 overflow-x-auto">
+                    {(
+                      [
+                        { id: 'visao', label: 'Balanço & Tesouraria' },
+                        { id: 'faturas', label: `Faturação & FactPlus (${financialRecords.length})` },
+                        { id: 'historico', label: `Histórico de Faturas (${financialRecords.length})` },
+                        { id: 'despesas', label: `Despesas & Folha (${expensesList.length})` },
+                        { id: 'inadimplencia', label: `Cobrança & Atrasos (${collectionsQueue.length})` }
+                      ] as const
+                    ).map((sub) => (
+                      <button
+                        key={sub.id}
+                        type="button"
+                        onClick={() => setFinanceSubTab(sub.id)}
+                        className={`px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
+                          financeSubTab === sub.id
+                            ? 'bg-[#ed145b] text-white shadow-xs'
+                            : 'text-[#5c3f42] hover:bg-[#fff1e7] hover:text-[#211a14]'
+                        }`}
+                      >
+                        {sub.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* SUB-ABA 1: BALANÇO & TESOURARIA */}
+                  {financeSubTab === 'visao' && (
+                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+                      {/* Distribuição de Despesas vs Entradas */}
+                      <div className="lg:col-span-5 bg-white rounded-2xl border border-[#eee0d6] p-5 space-y-4 shadow-xs">
+                        <div className="flex items-center justify-between">
+                          <div>
+                            <h4 className="font-bold text-sm text-[#211a14] font-['Quicksand']">
+                              Estrutura de Custos & Fluxo
+                            </h4>
+                            <p className="text-[11px] text-[#5c3f42]">
+                              Peso de cada categoria de despesa face às receitas
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setAddExpenseModalOpen(true)}
+                            className="text-[11px] font-bold text-[#ed145b] hover:underline cursor-pointer"
+                          >
+                            + Nova Despesa
+                          </button>
+                        </div>
+
+                        <div className="p-3.5 rounded-xl bg-[#fff8f5] border border-[#eee0d6] space-y-2 text-xs">
+                          <div className="flex justify-between">
+                            <span className="text-[#5c3f42]">Total Entradas Liquidadas</span>
+                            <strong className="text-emerald-700 tabular-nums">
+                              + Kz {metrics.totalPaid.toLocaleString('pt-PT')}
+                            </strong>
+                          </div>
+                          <div className="flex justify-between">
+                            <span className="text-[#5c3f42]">Total Saídas (Pagas + Agendadas)</span>
+                            <strong className="text-rose-700 tabular-nums">
+                              - Kz {(metrics.totalExpensesPaid + metrics.totalExpensesCommitted).toLocaleString('pt-PT')}
+                            </strong>
+                          </div>
+                          <div className="flex justify-between pt-2 border-t border-[#eee0d6] text-sm">
+                            <span className="font-bold text-[#211a14]">Resultado Operacional</span>
+                            <strong className={metrics.netCashBalance >= 0 ? 'text-emerald-700' : 'text-rose-700'}>
+                              Kz {metrics.netCashBalance.toLocaleString('pt-PT')}
+                            </strong>
+                          </div>
+                        </div>
+
+                        <div className="space-y-2.5">
+                          <p className="text-[11px] font-bold uppercase text-[#8c6b6d]">Despesas por Categoria</p>
+                          {expensesByCategory.length === 0 ? (
+                            <div className="p-4 rounded-xl bg-[#fff8f5] border border-[#eee0d6] text-xs text-[#5c3f42] text-center">
+                              Nenhuma despesa registada ainda. Registe salários, cantina ou renda para acompanhar a margem da escola.
+                            </div>
+                          ) : (
+                            expensesByCategory.map((item) => (
+                              <div key={item.category} className="space-y-1 text-xs">
+                                <div className="flex justify-between">
+                                  <span className="font-semibold text-[#211a14]">{item.category}</span>
+                                  <span className="font-bold tabular-nums text-[#5c3f42]">
+                                    Kz {item.total.toLocaleString('pt-PT')} ({item.pct}%)
+                                  </span>
+                                </div>
+                                <div className="w-full h-2 bg-[#faebe1] rounded-full overflow-hidden">
+                                  <div
+                                    className="h-full bg-[#ed145b] rounded-full"
+                                    style={{ width: `${Math.max(4, item.pct)}%` }}
+                                  />
+                                </div>
+                              </div>
+                            ))
+                          )}
+                        </div>
                       </div>
-                    ) : (
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-left text-xs">
-                          <thead className="bg-[#fff8f5] border-b border-[#eee0d6] text-[#5c3f42] font-bold uppercase text-[10px] tracking-wider">
-                            <tr>
-                              <th className="p-3.5">Criança & Turma</th>
-                              <th className="p-3.5">Responsável Financeiro (NIF)</th>
-                              <th className="p-3.5">Método & Fatura</th>
-                              <th className="p-3.5">Valor (Kz) & Vencimento</th>
-                              <th className="p-3.5">Estado / FactPlus</th>
-                              <th className="p-3.5 text-right">Ações</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-[#eee0d6]">
-                            {filteredFinance.map((record) => {
-                              const isValidating = validatingInvoiceId === record.id;
-                              const isFactPlusOk =
-                                record.factplus_status?.includes('Certificada') ||
-                                record.factplus_status?.includes('Validada');
-                              return (
-                                <tr key={record.id} className="hover:bg-[#fff1e7]/70 transition-colors">
-                                  <td className="p-3.5">
-                                    <p className="font-bold text-[#211a14]">{record.student_name}</p>
-                                    <span className="text-[10px] text-[#5c3f42]">{record.class_group}</span>
-                                  </td>
-                                  <td className="p-3.5">
-                                    <span className="font-bold text-[#211a14] block">{record.guardian_name}</span>
-                                    <span className="text-[10px] text-[#5c3f42] font-mono">NIF: {record.nif}</span>
-                                  </td>
-                                  <td className="p-3.5">
-                                    <span className="font-semibold text-[#5c3f42] flex items-center gap-1">
-                                      <CreditCard className="w-3.5 h-3.5 text-[#8c6b6d]" />
-                                      {record.payment_method}
-                                    </span>
-                                    <span className="text-[10px] text-[#8c6b6d] font-mono block">{record.invoice_number}</span>
-                                    {record.factplus_reference && (
-                                      <span className="text-[10px] text-[#00a6c0] font-mono font-bold block">
-                                        FactPlus Ref: {record.factplus_reference}
-                                      </span>
-                                    )}
-                                  </td>
-                                  <td className="p-3.5">
-                                    <span className="font-bold text-[#211a14] tabular-nums">
-                                      Kz {Number(record.amount).toLocaleString('pt-PT')}
-                                    </span>
-                                    <span className="text-[10px] text-[#5c3f42] block">Venc: {record.due_date}</span>
-                                  </td>
-                                  <td className="p-3.5 space-y-1">
-                                    <span
-                                      className={`px-2.5 py-0.5 rounded-md font-bold text-[10px] inline-block ${
-                                        record.status === 'Liquidado'
-                                          ? 'bg-emerald-100 text-emerald-800'
-                                          : 'bg-amber-100 text-amber-800'
-                                      }`}
-                                    >
-                                      {record.status}
-                                    </span>
-                                    {record.factplus_status && (
+
+                      {/* Desempenho Financeiro por Turma */}
+                      <div className="lg:col-span-7 bg-white rounded-2xl border border-[#eee0d6] overflow-hidden shadow-xs">
+                        <div className="px-5 py-4 border-b border-[#eee0d6] flex items-center justify-between gap-2">
+                          <div>
+                            <h4 className="font-bold text-sm text-[#211a14] font-['Quicksand']">
+                              Receita & Cobrança por Turma
+                            </h4>
+                            <p className="text-[11px] text-[#5c3f42]">
+                              Comparativo entre valor faturado, cobrado e pendente em cada sala
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setBatchInvoiceModalOpen(true)}
+                            className="text-xs font-bold text-[#00a6c0] hover:underline cursor-pointer"
+                          >
+                            Gerar Mensalidades
+                          </button>
+                        </div>
+
+                        {classroomFinancialSummary.length === 0 ? (
+                          <div className="p-6 text-center text-xs text-[#5c3f42]">
+                            Sem turmas ou lançamentos registados ainda.
+                          </div>
+                        ) : (
+                          <div className="overflow-x-auto">
+                            <table className="w-full text-left text-xs">
+                              <thead className="bg-[#fff8f5] border-b border-[#eee0d6] text-[#5c3f42] font-bold uppercase text-[10px]">
+                                <tr>
+                                  <th className="p-3.5">Turma</th>
+                                  <th className="p-3.5 text-center">Alunos</th>
+                                  <th className="p-3.5 text-right">Faturado</th>
+                                  <th className="p-3.5 text-right">Recebido</th>
+                                  <th className="p-3.5 text-right">Pendente</th>
+                                  <th className="p-3.5 text-right">Cobrança</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-[#eee0d6]">
+                                {classroomFinancialSummary.map((row) => (
+                                  <tr key={row.name} className="hover:bg-[#fff1e7]/60">
+                                    <td className="p-3.5 font-bold text-[#211a14]">{row.name}</td>
+                                    <td className="p-3.5 text-center text-[#5c3f42]">{row.enrolled}</td>
+                                    <td className="p-3.5 text-right tabular-nums text-[#211a14]">
+                                      Kz {row.billed.toLocaleString('pt-PT')}
+                                    </td>
+                                    <td className="p-3.5 text-right tabular-nums font-bold text-emerald-700">
+                                      Kz {row.paid.toLocaleString('pt-PT')}
+                                    </td>
+                                    <td className="p-3.5 text-right tabular-nums font-bold text-amber-700">
+                                      Kz {row.pending.toLocaleString('pt-PT')}
+                                    </td>
+                                    <td className="p-3.5 text-right font-bold tabular-nums text-[#00a6c0]">
+                                      {row.collectionPct}%
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* SUB-ABA 2: FATURAÇÃO & FACTPLUS */}
+                  {financeSubTab === 'faturas' && (
+                    <div className="space-y-4">
+                      {/* Estado da Integração FactPlus */}
+                      <div
+                        className={`rounded-xl border px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs ${
+                          factPlusStatus?.configured
+                            ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
+                            : 'bg-amber-50/80 border-amber-200 text-amber-900'
+                        }`}
+                      >
+                        <div className="flex items-start sm:items-center gap-2.5">
+                          {factPlusStatus?.configured ? (
+                            <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5 sm:mt-0" />
+                          ) : (
+                            <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5 sm:mt-0" />
+                          )}
+                          <div>
+                            <p className="font-bold">
+                              {factPlusStatus?.configured
+                                ? 'API FactPlus (Angola AGT) ligada no servidor'
+                                : 'Pré-validação AGT ativa • Chave FactPlus ainda não configurada no servidor'}
+                            </p>
+                            <p className="text-[11px] opacity-85">
+                              {factPlusStatus?.configured
+                                ? `Endpoint ativo: ${factPlusStatus.apiUrl} • Clique em "FactPlus" em qualquer fatura para certificar ou consultar.`
+                                : 'Para certificação online na FactPlus, adicione a variável secreta FACTPLUS_API_KEY nas definições do ambiente do servidor.'}
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setVerifyRefResult(null);
+                            setVerifyRefInput('');
+                            setVerifyRefRecordId('');
+                            setVerifyRefModalOpen(true);
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-white border border-[#eee0d6] text-[#211a14] font-bold text-[11px] flex items-center gap-1.5 cursor-pointer shrink-0"
+                        >
+                          <ShieldCheck className="w-3.5 h-3.5 text-[#00a6c0]" />
+                          <span>Validar Referência</span>
+                        </button>
+                      </div>
+
+                      {/* Estado das Chaves VAPID (Web Push em portal_config) */}
+                      <div
+                        className={`rounded-xl border px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs ${
+                          vapidStatus?.storedInDb
+                            ? 'bg-sky-50/70 border-sky-200 text-sky-950'
+                            : 'bg-amber-50/70 border-amber-200 text-amber-900'
+                        }`}
+                      >
+                        <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+                          <Bell
+                            className={`w-4 h-4 shrink-0 mt-0.5 sm:mt-0 ${
+                              vapidStatus?.storedInDb ? 'text-[#00a6c0]' : 'text-amber-700'
+                            }`}
+                          />
+                          <div className="min-w-0">
+                            <p className="font-bold">
+                              {vapidStatus?.storedInDb
+                                ? 'Notificações Push (VAPID) guardadas em portal_config (Supabase)'
+                                : vapidStatus?.schemaMissing
+                                ? 'Tabela portal_config ainda não criada no Supabase'
+                                : 'Chaves Push (VAPID) ainda não gravadas em portal_config'}
+                            </p>
+                            <p className="text-[11px] opacity-85 truncate">
+                              {vapidStatus?.storedInDb && vapidStatus.publicKey
+                                ? `Chave pública ativa (web_push_vapid): ${vapidStatus.publicKey.slice(0, 26)}...`
+                                : vapidStatus?.schemaMissing
+                                ? 'Execute supabase/schema.sql no SQL Editor do Supabase e clique ao lado para gerar as chaves.'
+                                : 'Clique para gerar o par VAPID e gravar automaticamente na tabela portal_config.'}
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={vapidBusy}
+                          onClick={() => handleGenerateVapidKeys(Boolean(vapidStatus?.storedInDb))}
+                          className="px-3 py-1.5 rounded-lg bg-white border border-[#eee0d6] hover:bg-[#fff8f5] text-[#211a14] font-bold text-[11px] flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-60"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 text-[#00a6c0] ${vapidBusy ? 'animate-spin' : ''}`} />
+                          <span>
+                            {vapidBusy
+                              ? 'A gerar...'
+                              : vapidStatus?.storedInDb
+                              ? 'Regenerar Chaves VAPID'
+                              : 'Gerar Chaves em portal_config'}
+                          </span>
+                        </button>
+                      </div>
+
+                      {/* Filtros de Estado e Turma */}
+                      <div className="bg-white rounded-2xl border border-[#eee0d6] p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="flex items-center gap-1.5 flex-wrap" role="tablist" aria-label="Filtrar faturas por estado">
+                          {(
+                            [
+                              { id: 'todas', label: `Todas (${financialRecords.length})` },
+                              {
+                                id: 'Pendente',
+                                label: `Pendentes (${financialRecords.filter((f) => f.status === 'Pendente').length})`
+                              },
+                              {
+                                id: 'Aviso Enviado',
+                                label: `Avisos (${financialRecords.filter((f) => f.status === 'Aviso Enviado').length})`
+                              },
+                              {
+                                id: 'Liquidado',
+                                label: `Liquidadas (${financialRecords.filter((f) => f.status === 'Liquidado').length})`
+                              }
+                            ] as const
+                          ).map((tab) => (
+                            <button
+                              key={tab.id}
+                              type="button"
+                              onClick={() => setFinanceStatusFilter(tab.id)}
+                              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                                financeStatusFilter === tab.id
+                                  ? 'bg-[#211a14] text-white'
+                                  : 'bg-[#fff8f5] text-[#5c3f42] hover:bg-[#faebe1]'
+                              }`}
+                            >
+                              {tab.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        <div className="flex items-center gap-2 text-xs">
+                          <label htmlFor="finance-class-filter" className="font-bold text-[#5c3f42] whitespace-nowrap">
+                            Turma:
+                          </label>
+                          <select
+                            id="finance-class-filter"
+                            value={financeClassFilter}
+                            onChange={(e) => setFinanceClassFilter(e.target.value)}
+                            className="px-3 py-1.5 rounded-xl border border-[#eee0d6] bg-[#fff8f5] text-[#211a14] font-semibold"
+                          >
+                            <option value="todas">Todas as turmas</option>
+                            {classesList.map((c) => (
+                              <option key={c.id} value={c.name}>
+                                {c.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+
+                      <div className="bg-white rounded-2xl border border-[#eee0d6] overflow-hidden shadow-xs">
+                        {filteredFinance.length === 0 ? (
+                          <div className="p-8 text-center text-xs text-[#5c3f42]">
+                            Nenhum lançamento financeiro encontrado para os filtros aplicados.
+                          </div>
+                        ) : (
+                          <div className="overflow-x-auto">
+                            <table className="w-full text-left text-xs">
+                              <thead className="bg-[#fff8f5] border-b border-[#eee0d6] text-[#5c3f42] font-bold uppercase text-[10px] tracking-wider">
+                                <tr>
+                                  <th className="p-3.5">Criança & Turma</th>
+                                  <th className="p-3.5">Responsável & Descrição</th>
+                                  <th className="p-3.5">Documento & Método</th>
+                                  <th className="p-3.5">Valor (Kz) & Vencimento</th>
+                                  <th className="p-3.5">Estado / FactPlus</th>
+                                  <th className="p-3.5 text-right">Ações</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-[#eee0d6]">
+                                {filteredFinance.map((record) => {
+                                  const isValidating = validatingInvoiceId === record.id;
+                                  const isElectronicDoc = getInvoiceDocTypeCode(record.invoice_number) === 'FE';
+                                  const isFactPlusOk =
+                                    record.factplus_status?.includes('Certificada') ||
+                                    record.factplus_status?.includes('Validada');
+                                  const isFactPlusPending =
+                                    record.factplus_status?.includes('Local') ||
+                                    record.factplus_status?.includes('Pendente') ||
+                                    record.factplus_status?.includes('Pronta');
+                                  const isFactPlusCanceled = record.factplus_status?.includes('Anulada');
+                                  const taxRateVal = Number.isFinite(Number(record.tax_rate)) ? Number(record.tax_rate) : 0;
+                                  const taxExemptionVal = record.tax_exemption_code || 'M10';
+                                  const docCurrency = record.currency || 'AOA';
+                                  return (
+                                    <tr key={record.id} className="hover:bg-[#fff1e7]/70 transition-colors">
+                                      <td className="p-3.5">
+                                        <p className="font-bold text-[#211a14]">{record.student_name}</p>
+                                        <span className="text-[10px] text-[#5c3f42]">{record.class_group}</span>
+                                      </td>
+                                      <td className="p-3.5">
+                                        <span className="font-bold text-[#211a14] block">{record.guardian_name}</span>
+                                        <span className="text-[11px] text-[#5c3f42] block">{record.description}</span>
+                                        <span className="text-[10px] text-[#8c6b6d] font-mono">
+                                          NIF: {record.nif} • {taxRateVal === 0 ? `IVA 0% (${taxExemptionVal})` : `IVA ${taxRateVal}%`}
+                                        </span>
+                                      </td>
+                                      <td className="p-3.5">
+                                        <div className="flex items-center gap-1.5">
+                                          <span className="font-bold text-[#211a14] font-mono">{record.invoice_number}</span>
+                                          {isElectronicDoc && (
+                                            <span className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-900 font-extrabold text-[9px] uppercase tracking-wide">
+                                              FE
+                                            </span>
+                                          )}
+                                        </div>
+                                        <span className="font-semibold text-[#5c3f42] flex items-center gap-1 mt-0.5">
+                                          <CreditCard className="w-3.5 h-3.5 text-[#8c6b6d]" />
+                                          {record.payment_method}
+                                        </span>
+                                        {record.factplus_reference && (
+                                          <span className="text-[10px] text-[#00a6c0] font-mono font-bold block mt-0.5">
+                                            FactPlus Ref: {record.factplus_reference}
+                                          </span>
+                                        )}
+                                      </td>
+                                      <td className="p-3.5">
+                                        <span className="font-bold text-[#211a14] tabular-nums">
+                                          {docCurrency === 'AOA' ? 'Kz' : docCurrency}{' '}
+                                          {Number(record.amount).toLocaleString('pt-PT')}
+                                        </span>
+                                        <span className="text-[10px] text-[#5c3f42] block">
+                                          {record.paid_date ? `Pago: ${record.paid_date}` : `Venc: ${record.due_date}`}
+                                        </span>
+                                      </td>
+                                      <td className="p-3.5 space-y-1">
+                                        <span
+                                          className={`px-2.5 py-0.5 rounded-md font-bold text-[10px] inline-block ${
+                                            record.status === 'Liquidado'
+                                              ? 'bg-emerald-100 text-emerald-800'
+                                              : record.status === 'Aviso Enviado'
+                                              ? 'bg-rose-100 text-rose-800'
+                                              : 'bg-amber-100 text-amber-800'
+                                          }`}
+                                        >
+                                          {record.status}
+                                        </span>
+                                        {record.factplus_status && (
+                                          <span
+                                            title={record.factplus_message || undefined}
+                                            className={`px-2 py-0.5 rounded-md font-bold text-[10px] block w-fit ${
+                                              isFactPlusOk
+                                                ? 'bg-sky-100 text-sky-900'
+                                                : isFactPlusPending
+                                                ? 'bg-amber-50 text-amber-900 border border-amber-200'
+                                                : isFactPlusCanceled
+                                                ? 'bg-stone-200 text-stone-700'
+                                                : 'bg-rose-100 text-rose-800'
+                                            }`}
+                                          >
+                                            {record.factplus_status}
+                                          </span>
+                                        )}
+                                      </td>
+                                      <td className="p-3.5 text-right space-x-1.5 whitespace-nowrap">
+                                        <button
+                                          type="button"
+                                          disabled={isValidating}
+                                          onClick={() => handleValidateFactPlus(record)}
+                                          className="px-2.5 py-1 bg-sky-50 hover:bg-sky-100 text-[#00a6c0] rounded-lg font-bold text-[11px] transition-colors inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                                        >
+                                          {isValidating ? (
+                                            <RefreshCw className="w-3 h-3 animate-spin" />
+                                          ) : (
+                                            <ShieldCheck className="w-3 h-3" />
+                                          )}
+                                          <span>
+                                            {isValidating
+                                              ? 'A validar...'
+                                              : record.factplus_reference
+                                              ? 'Estado FactPlus'
+                                              : isElectronicDoc
+                                              ? 'Certificar FE'
+                                              : 'FactPlus'}
+                                          </span>
+                                        </button>
+                                        {record.status === 'Pendente' && (
+                                          <button
+                                            type="button"
+                                            onClick={() => handleSendInvoiceReminder(record)}
+                                            className="px-2.5 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 rounded-lg font-bold text-[11px] transition-colors cursor-pointer"
+                                          >
+                                            Aviso
+                                          </button>
+                                        )}
+                                        {record.status !== 'Liquidado' && (
+                                          <button
+                                            type="button"
+                                            onClick={() => handleMarkInvoicePaid(record)}
+                                            className="px-2.5 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 rounded-lg font-bold text-[11px] transition-colors cursor-pointer"
+                                          >
+                                            Liquidar
+                                          </button>
+                                        )}
+                                        <button
+                                          type="button"
+                                          onClick={() => setReceiptModalRecord(record)}
+                                          className="px-2.5 py-1 bg-pink-50 hover:bg-pink-100 text-[#ed145b] rounded-lg font-bold text-[11px] transition-colors inline-flex items-center gap-1 cursor-pointer"
+                                        >
+                                          <Printer className="w-3 h-3" />
+                                          <span>Fatura / Recibo</span>
+                                        </button>
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* SUB-ABA 2B: PAINEL DE VISUALIZAÇÃO DE HISTÓRICO DE FATURAS */}
+                  {financeSubTab === 'historico' && (
+                    <div className="space-y-4">
+                      {/* Cabeçalho & Resumo do Histórico Filtrado */}
+                      <div className="bg-white rounded-2xl border border-[#eee0d6] overflow-hidden">
+                        <div className="px-5 py-4 border-b border-[#eee0d6] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                          <div>
+                            <h4 className="font-bold text-sm text-[#211a14] font-['Quicksand'] flex items-center gap-2">
+                              <History className="w-4 h-4 text-[#00a6c0]" />
+                              <span>Histórico Completo de Faturas</span>
+                            </h4>
+                            <p className="text-[11px] text-[#5c3f42] mt-0.5">
+                              Consulte faturas emitidas, pendentes ou canceladas e filtre por intervalo de datas ou aluno
+                            </p>
+                          </div>
+
+                          <div className="flex items-center gap-2 flex-wrap shrink-0">
+                            <button
+                              type="button"
+                              onClick={handleExportHistoryCsv}
+                              disabled={filteredHistoryInvoices.length === 0}
+                              className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#fff8f5] border border-[#eee0d6] hover:bg-[#faebe1] text-[#211a14] font-bold text-xs flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
+                            >
+                              <Download className="w-3.5 h-3.5 text-[#5c3f42]" />
+                              <span>Exportar CSV ({filteredHistoryStats.totalCount})</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setAddInvoiceModalOpen(true)}
+                              className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#ed145b] hover:bg-pink-600 text-white font-bold text-xs flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                              <span>Emitir Fatura</span>
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Métricas do Histórico Filtrado com Divisores Finos */}
+                        <div className="grid grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-[#eee0d6] bg-[#fffcf9]">
+                          <div className="p-4">
+                            <span className="text-[11px] font-bold text-[#8c6b6d] block">
+                              Faturas na Vista
+                            </span>
+                            <p className="text-lg font-extrabold font-['Quicksand'] tabular-nums text-[#211a14] mt-0.5">
+                              {filteredHistoryStats.totalCount}
+                            </p>
+                            <span className="text-[11px] text-[#5c3f42] tabular-nums">
+                              Kz {filteredHistoryStats.totalAmount.toLocaleString('pt-PT')}
+                            </span>
+                          </div>
+
+                          <div className="p-4">
+                            <span className="text-[11px] font-bold text-[#8c6b6d] block">
+                              Emitidas (Liquidadas / FactPlus)
+                            </span>
+                            <p className="text-lg font-extrabold font-['Quicksand'] tabular-nums text-emerald-700 mt-0.5">
+                              {filteredHistoryStats.emitidaCount}
+                            </p>
+                            <span className="text-[11px] text-[#5c3f42] tabular-nums">
+                              Kz {filteredHistoryStats.emitidaAmount.toLocaleString('pt-PT')}
+                            </span>
+                          </div>
+
+                          <div className="p-4">
+                            <span className="text-[11px] font-bold text-[#8c6b6d] block">
+                              Pendentes
+                            </span>
+                            <p className="text-lg font-extrabold font-['Quicksand'] tabular-nums text-amber-700 mt-0.5">
+                              {filteredHistoryStats.pendenteCount}
+                            </p>
+                            <span className="text-[11px] text-[#5c3f42] tabular-nums">
+                              Kz {filteredHistoryStats.pendenteAmount.toLocaleString('pt-PT')}
+                            </span>
+                          </div>
+
+                          <div className="p-4">
+                            <span className="text-[11px] font-bold text-[#8c6b6d] block">
+                              Canceladas
+                            </span>
+                            <p className="text-lg font-extrabold font-['Quicksand'] tabular-nums text-rose-700 mt-0.5">
+                              {filteredHistoryStats.canceladaCount}
+                            </p>
+                            <span className="text-[11px] text-[#5c3f42] tabular-nums">
+                              Kz {filteredHistoryStats.canceladaAmount.toLocaleString('pt-PT')}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Barra de Filtros: Estado, Aluno e Intervalo de Datas */}
+                      <div className="bg-white rounded-2xl border border-[#eee0d6] p-4 space-y-3">
+                        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                          <div
+                            className="flex items-center gap-1.5 flex-wrap"
+                            role="tablist"
+                            aria-label="Filtrar histórico de faturas por estado"
+                          >
+                            {(
+                              [
+                                { id: 'todos', label: `Todas (${historyCounts.todos})` },
+                                { id: 'pendente', label: `Pendente (${historyCounts.pendente})` },
+                                { id: 'emitida', label: `Emitida (${historyCounts.emitida})` },
+                                { id: 'cancelada', label: `Cancelada (${historyCounts.cancelada})` }
+                              ] as const
+                            ).map((tab) => (
+                              <button
+                                key={tab.id}
+                                type="button"
+                                onClick={() => setHistoryStateFilter(tab.id)}
+                                className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                                  historyStateFilter === tab.id
+                                    ? 'bg-[#211a14] text-white'
+                                    : 'bg-[#fff8f5] text-[#5c3f42] hover:bg-[#faebe1]'
+                                }`}
+                              >
+                                {tab.label}
+                              </button>
+                            ))}
+                          </div>
+
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setHistoryDateFrom(todayIsoDate);
+                                setHistoryDateTo(todayIsoDate);
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg bg-[#fff8f5] hover:bg-[#faebe1] border border-[#eee0d6] text-[11px] font-bold text-[#5c3f42] whitespace-nowrap cursor-pointer"
+                            >
+                              Hoje
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const end = new Date();
+                                const start = new Date();
+                                start.setDate(end.getDate() - 7);
+                                setHistoryDateFrom(start.toISOString().slice(0, 10));
+                                setHistoryDateTo(end.toISOString().slice(0, 10));
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg bg-[#fff8f5] hover:bg-[#faebe1] border border-[#eee0d6] text-[11px] font-bold text-[#5c3f42] whitespace-nowrap cursor-pointer"
+                            >
+                              Últimos 7 dias
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const now = new Date();
+                                const firstDay = new Date(now.getFullYear(), now.getMonth(), 1)
+                                  .toISOString()
+                                  .slice(0, 10);
+                                setHistoryDateFrom(firstDay);
+                                setHistoryDateTo(now.toISOString().slice(0, 10));
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg bg-[#fff8f5] hover:bg-[#faebe1] border border-[#eee0d6] text-[11px] font-bold text-[#5c3f42] whitespace-nowrap cursor-pointer"
+                            >
+                              Este Mês
+                            </button>
+                            {(historyStateFilter !== 'todos' ||
+                              historyStudentFilter !== 'todos' ||
+                              historyQuery.trim() !== '' ||
+                              historyDateFrom !== '' ||
+                              historyDateTo !== '') && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setHistoryStateFilter('todos');
+                                  setHistoryStudentFilter('todos');
+                                  setHistoryQuery('');
+                                  setHistoryDateFrom('');
+                                  setHistoryDateTo('');
+                                }}
+                                className="px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-bold flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                <span>Limpar</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-2 border-t border-[#eee0d6] text-xs">
+                          <div>
+                            <label
+                              htmlFor="history-student-select"
+                              className="font-bold text-[#5c3f42] block mb-1 text-[11px]"
+                            >
+                              Filtrar por Aluno
+                            </label>
+                            <select
+                              id="history-student-select"
+                              value={historyStudentFilter}
+                              onChange={(e) => setHistoryStudentFilter(e.target.value)}
+                              className="w-full min-h-[38px] px-3 py-1.5 rounded-xl border border-[#eee0d6] bg-[#fff8f5] text-[#211a14] font-semibold focus:outline-none focus:border-[#00a6c0]"
+                            >
+                              <option value="todos">Todos os alunos ({historyStudentOptions.length})</option>
+                              {historyStudentOptions.map((studentName) => (
+                                <option key={studentName} value={studentName}>
+                                  {studentName}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div>
+                            <label
+                              htmlFor="history-search-input"
+                              className="font-bold text-[#5c3f42] block mb-1 text-[11px]"
+                            >
+                              Pesquisar Aluno, Fatura ou NIF
+                            </label>
+                            <div className="relative">
+                              <Search className="w-3.5 h-3.5 text-[#8c6b6d] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                              <input
+                                id="history-search-input"
+                                type="text"
+                                value={historyQuery}
+                                onChange={(e) => setHistoryQuery(e.target.value)}
+                                placeholder="Ex: Maria, FE-2026..."
+                                className="w-full min-h-[38px] pl-8 pr-3 py-1.5 rounded-xl border border-[#eee0d6] bg-[#fff8f5] text-[#211a14] focus:outline-none focus:border-[#00a6c0]"
+                              />
+                            </div>
+                          </div>
+
+                          <div>
+                            <label
+                              htmlFor="history-date-from"
+                              className="font-bold text-[#5c3f42] block mb-1 text-[11px]"
+                            >
+                              Data Inicial (De)
+                            </label>
+                            <input
+                              id="history-date-from"
+                              type="date"
+                              value={historyDateFrom}
+                              onChange={(e) => setHistoryDateFrom(e.target.value)}
+                              className="w-full min-h-[38px] px-3 py-1.5 rounded-xl border border-[#eee0d6] bg-[#fff8f5] text-[#211a14] tabular-nums focus:outline-none focus:border-[#00a6c0]"
+                            />
+                          </div>
+
+                          <div>
+                            <label
+                              htmlFor="history-date-to"
+                              className="font-bold text-[#5c3f42] block mb-1 text-[11px]"
+                            >
+                              Data Final (Até)
+                            </label>
+                            <input
+                              id="history-date-to"
+                              type="date"
+                              value={historyDateTo}
+                              onChange={(e) => setHistoryDateTo(e.target.value)}
+                              className="w-full min-h-[38px] px-3 py-1.5 rounded-xl border border-[#eee0d6] bg-[#fff8f5] text-[#211a14] tabular-nums focus:outline-none focus:border-[#00a6c0]"
+                            />
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Tabela do Histórico de Faturas */}
+                      <div className="bg-white rounded-2xl border border-[#eee0d6] overflow-hidden">
+                        {filteredHistoryInvoices.length === 0 ? (
+                          <div className="p-8 text-center space-y-3 text-xs text-[#5c3f42]">
+                            <p className="font-bold text-sm text-[#211a14]">
+                              Nenhuma fatura encontrada para os critérios selecionados.
+                            </p>
+                            <p>
+                              Ajuste o estado (Pendente, Emitida, Cancelada), o aluno ou o intervalo de datas para visualizar outros registos.
+                            </p>
+                            <div className="flex items-center justify-center gap-2">
+                              {financialRecords.length > 0 ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setHistoryStateFilter('todos');
+                                    setHistoryStudentFilter('todos');
+                                    setHistoryQuery('');
+                                    setHistoryDateFrom('');
+                                    setHistoryDateTo('');
+                                  }}
+                                  className="px-4 py-2 rounded-xl bg-[#211a14] text-white font-bold text-xs cursor-pointer"
+                                >
+                                  Repor Todos os Filtros
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setAddInvoiceModalOpen(true)}
+                                  className="px-4 py-2 rounded-xl bg-[#ed145b] text-white font-bold text-xs cursor-pointer"
+                                >
+                                  Emitir Primeira Fatura
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="overflow-x-auto">
+                            <table className="w-full text-left text-xs">
+                              <thead className="bg-[#fff8f5] border-b border-[#eee0d6] text-[#5c3f42] font-bold uppercase text-[10px] tracking-wider">
+                                <tr>
+                                  <th className="p-3.5">Emissão & Vencimento</th>
+                                  <th className="p-3.5">Fatura / Série</th>
+                                  <th className="p-3.5">Aluno & Encarregado</th>
+                                  <th className="p-3.5">Descrição & Pagamento</th>
+                                  <th className="p-3.5 text-right">Montante</th>
+                                  <th className="p-3.5">Estado</th>
+                                  <th className="p-3.5 text-right">Ações</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-[#eee0d6]">
+                                {filteredHistoryInvoices.map(({ record, historyState, isoDate }) => {
+                                  const isValidating = validatingInvoiceId === record.id;
+                                  const docCode = getInvoiceDocTypeCode(record.invoice_number);
+                                  const docCurrency = record.currency || 'AOA';
+                                  const taxRateVal = Number.isFinite(Number(record.tax_rate))
+                                    ? Number(record.tax_rate)
+                                    : 0;
+                                  const taxExemptionVal = record.tax_exemption_code || 'M10';
+
+                                  return (
+                                    <tr key={record.id} className="hover:bg-[#fff1e7]/70 transition-colors">
+                                      <td className="p-3.5 whitespace-nowrap">
+                                        <span className="font-mono font-bold text-[#211a14] tabular-nums block">
+                                          {formatIsoDatePt(isoDate)}
+                                        </span>
+                                        <span className="text-[11px] text-[#5c3f42] tabular-nums">
+                                          Venc: {record.due_date}
+                                        </span>
+                                      </td>
+
+                                      <td className="p-3.5">
+                                        <div className="flex items-center gap-1.5">
+                                          <span className="font-mono font-bold text-[#211a14] whitespace-nowrap">
+                                            {record.invoice_number}
+                                          </span>
+                                          <span className="text-[10px] font-bold text-[#00a6c0]">
+                                            · {docCode}
+                                          </span>
+                                        </div>
+                                        {record.factplus_reference ? (
+                                          <span className="text-[10px] font-mono font-semibold text-[#00a6c0] block mt-0.5">
+                                            Ref. FactPlus: {record.factplus_reference}
+                                          </span>
+                                        ) : (
+                                          <span className="text-[10px] text-[#8c6b6d] block mt-0.5">
+                                            {getInvoiceDocTypeLabel(record.invoice_number)}
+                                          </span>
+                                        )}
+                                      </td>
+
+                                      <td className="p-3.5">
+                                        <p className="font-bold text-[#211a14]">{record.student_name}</p>
+                                        <p className="text-[11px] text-[#5c3f42]">
+                                          {record.class_group} · {record.guardian_name} · NIF {record.nif}
+                                        </p>
+                                      </td>
+
+                                      <td className="p-3.5">
+                                        <p className="font-semibold text-[#211a14]">{record.description}</p>
+                                        <p className="text-[11px] text-[#5c3f42]">
+                                          {record.payment_method} ·{' '}
+                                          {taxRateVal === 0
+                                            ? `IVA 0% (${taxExemptionVal})`
+                                            : `IVA ${taxRateVal}%`}
+                                        </p>
+                                      </td>
+
+                                      <td className="p-3.5 text-right font-extrabold text-[#211a14] tabular-nums whitespace-nowrap">
+                                        {docCurrency === 'AOA' ? 'Kz' : docCurrency}{' '}
+                                        {Number(record.amount || 0).toLocaleString('pt-PT')}
+                                      </td>
+
+                                      <td className="p-3.5">
+                                        {historyState === 'emitida' ? (
+                                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-emerald-100 text-emerald-800 font-bold text-[11px] whitespace-nowrap">
+                                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                            <span>Emitida</span>
+                                          </span>
+                                        ) : historyState === 'cancelada' ? (
+                                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-rose-100 text-rose-800 font-bold text-[11px] whitespace-nowrap">
+                                            <Ban className="w-3.5 h-3.5 shrink-0" />
+                                            <span>Cancelada</span>
+                                          </span>
+                                        ) : (
+                                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-amber-100 text-amber-800 font-bold text-[11px] whitespace-nowrap">
+                                            <Clock className="w-3.5 h-3.5 shrink-0" />
+                                            <span>Pendente</span>
+                                          </span>
+                                        )}
+                                        <span className="text-[10px] text-[#5c3f42] block mt-0.5">
+                                          {historyState === 'cancelada'
+                                            ? record.factplus_message || 'Documento anulado'
+                                            : record.paid_date
+                                            ? `Pago em ${record.paid_date}`
+                                            : record.factplus_status || record.status}
+                                        </span>
+                                      </td>
+
+                                      <td className="p-3.5 text-right space-x-1.5 whitespace-nowrap">
+                                        <button
+                                          type="button"
+                                          onClick={() => setReceiptModalRecord(record)}
+                                          className="px-2.5 py-1 bg-[#faebe1] hover:bg-[#eee0d6] text-[#211a14] rounded-lg font-bold text-[11px] transition-colors inline-flex items-center gap-1 cursor-pointer"
+                                        >
+                                          <Printer className="w-3 h-3" />
+                                          <span>Ver</span>
+                                        </button>
+
+                                        {historyState !== 'cancelada' && (
+                                          <>
+                                            <button
+                                              type="button"
+                                              disabled={isValidating}
+                                              onClick={() => handleValidateFactPlus(record)}
+                                              className="px-2.5 py-1 bg-sky-50 hover:bg-sky-100 text-[#00a6c0] rounded-lg font-bold text-[11px] transition-colors inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                                            >
+                                              {isValidating ? (
+                                                <RefreshCw className="w-3 h-3 animate-spin" />
+                                              ) : (
+                                                <ShieldCheck className="w-3 h-3" />
+                                              )}
+                                              <span>FactPlus</span>
+                                            </button>
+
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setCancelInvoiceTarget(record);
+                                                setCancelInvoiceReason('');
+                                              }}
+                                              className="px-2.5 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded-lg font-bold text-[11px] transition-colors inline-flex items-center gap-1 cursor-pointer"
+                                            >
+                                              <Ban className="w-3 h-3" />
+                                              <span>Cancelar</span>
+                                            </button>
+                                          </>
+                                        )}
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* SUB-ABA 3: DESPESAS OPERACIONAIS, FOLHA SALARIAL & CONTAS A PAGAR */}
+                  {financeSubTab === 'despesas' && (
+                    <div className="space-y-4">
+                      {!expensesSchemaReady && (
+                        <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex items-start gap-2.5">
+                          <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                          <div>
+                            <p className="font-bold">Tabela de despesas pendente de criação no Supabase</p>
+                            <p className="text-[11px]">
+                              Execute o script SQL atualizado no SQL Editor do Supabase para ativar a gravação permanente de despesas, folha salarial e contas a pagar.
+                            </p>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="bg-white rounded-2xl border border-[#eee0d6] p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="flex items-center gap-2 flex-wrap text-xs">
+                          <label htmlFor="exp-cat-filter" className="font-bold text-[#5c3f42]">
+                            Categoria:
+                          </label>
+                          <select
+                            id="exp-cat-filter"
+                            value={expenseCategoryFilter}
+                            onChange={(e) => setExpenseCategoryFilter(e.target.value)}
+                            className="px-3 py-1.5 rounded-xl border border-[#eee0d6] bg-[#fff8f5] text-[#211a14] font-semibold"
+                          >
+                            <option value="todas">Todas as categorias</option>
+                            <option value="Folha Salarial & Tias">Folha Salarial & Tias</option>
+                            <option value="Alimentação & Cantina">Alimentação & Cantina</option>
+                            <option value="Material Pedagógico">Material Pedagógico</option>
+                            <option value="Renda, Água & Energia">Renda, Água & Energia</option>
+                            <option value="Manutenção & Limpeza">Manutenção & Limpeza</option>
+                            <option value="Impostos & Segurança Social">Impostos & Segurança Social</option>
+                            <option value="Outros Custos">Outros Custos</option>
+                          </select>
+
+                          <div className="flex items-center gap-1">
+                            {(['todos', 'Pago', 'Agendado', 'Pendente'] as const).map((st) => (
+                              <button
+                                key={st}
+                                type="button"
+                                onClick={() => setExpenseStatusFilter(st)}
+                                className={`px-2.5 py-1 rounded-lg font-bold cursor-pointer ${
+                                  expenseStatusFilter === st
+                                    ? 'bg-[#211a14] text-white'
+                                    : 'bg-[#fff8f5] text-[#5c3f42] hover:bg-[#faebe1]'
+                                }`}
+                              >
+                                {st === 'todos' ? 'Todos' : st}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => setAddExpenseModalOpen(true)}
+                          className="px-3.5 py-1.5 rounded-xl bg-[#211a14] text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer self-start sm:self-auto"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>Nova Despesa / Salário</span>
+                        </button>
+                      </div>
+
+                      <div className="bg-white rounded-2xl border border-[#eee0d6] overflow-hidden shadow-xs">
+                        {filteredExpenses.length === 0 ? (
+                          <div className="p-8 text-center text-xs text-[#5c3f42] space-y-2">
+                            <p className="font-bold text-[#211a14]">Nenhuma despesa operacional registada nesta seleção.</p>
+                            <p>Registe vencimentos da equipa, fornecedores de alimentação, energia ou material didático.</p>
+                          </div>
+                        ) : (
+                          <div className="overflow-x-auto">
+                            <table className="w-full text-left text-xs">
+                              <thead className="bg-[#fff8f5] border-b border-[#eee0d6] text-[#5c3f42] font-bold uppercase text-[10px] tracking-wider">
+                                <tr>
+                                  <th className="p-3.5">Ref. & Categoria</th>
+                                  <th className="p-3.5">Fornecedor / Colaborador</th>
+                                  <th className="p-3.5">Descrição</th>
+                                  <th className="p-3.5">Data & Método</th>
+                                  <th className="p-3.5 text-right">Montante (Kz)</th>
+                                  <th className="p-3.5">Estado</th>
+                                  <th className="p-3.5 text-right">Ações</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-[#eee0d6]">
+                                {filteredExpenses.map((exp) => (
+                                  <tr key={exp.id} className="hover:bg-[#fff1e7]/70 transition-colors">
+                                    <td className="p-3.5">
+                                      <span className="font-mono font-bold text-[#211a14] block">{exp.reference_code}</span>
+                                      <span className="text-[11px] text-[#00a6c0] font-semibold">{exp.category}</span>
+                                    </td>
+                                    <td className="p-3.5">
+                                      <span className="font-bold text-[#211a14] block">{exp.supplier_name}</span>
+                                      {exp.supplier_nif && (
+                                        <span className="text-[10px] font-mono text-[#8c6b6d]">NIF: {exp.supplier_nif}</span>
+                                      )}
+                                    </td>
+                                    <td className="p-3.5 text-[#5c3f42]">
+                                      <span className="font-semibold text-[#211a14] block">{exp.description}</span>
+                                      {exp.notes && <span className="text-[10px] text-[#8c6b6d]">{exp.notes}</span>}
+                                    </td>
+                                    <td className="p-3.5 text-[#5c3f42]">
+                                      <span className="block font-semibold">{exp.expense_date}</span>
+                                      <span className="text-[10px] text-[#8c6b6d]">{exp.payment_method}</span>
+                                    </td>
+                                    <td className="p-3.5 text-right font-extrabold text-[#211a14] tabular-nums">
+                                      Kz {Number(exp.amount).toLocaleString('pt-PT')}
+                                    </td>
+                                    <td className="p-3.5">
                                       <span
-                                        className={`px-2 py-0.5 rounded-md font-bold text-[10px] block w-fit ${
-                                          isFactPlusOk
+                                        className={`px-2.5 py-0.5 rounded-md font-bold text-[10px] inline-block ${
+                                          exp.status === 'Pago'
+                                            ? 'bg-emerald-100 text-emerald-800'
+                                            : exp.status === 'Agendado'
                                             ? 'bg-sky-100 text-sky-900'
-                                            : 'bg-rose-100 text-rose-800'
+                                            : 'bg-amber-100 text-amber-800'
                                         }`}
                                       >
-                                        {record.factplus_status}
+                                        {exp.status}
+                                      </span>
+                                    </td>
+                                    <td className="p-3.5 text-right space-x-1.5 whitespace-nowrap">
+                                      {exp.status !== 'Pago' ? (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleToggleExpenseStatus(exp, 'Pago')}
+                                          className="px-2.5 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 rounded-lg font-bold text-[11px] cursor-pointer"
+                                        >
+                                          Marcar Pago
+                                        </button>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleToggleExpenseStatus(exp, 'Pendente')}
+                                          className="px-2.5 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 rounded-lg font-bold text-[11px] cursor-pointer"
+                                        >
+                                          Reabrir
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() => handleDeleteExpense(exp)}
+                                        className="p-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded-lg inline-flex items-center cursor-pointer"
+                                        title="Remover despesa"
+                                        aria-label="Remover despesa"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      </button>
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* SUB-ABA 4: COBRANÇA & INADIMPLÊNCIA */}
+                  {financeSubTab === 'inadimplencia' && (
+                    <div className="bg-white rounded-2xl border border-[#eee0d6] overflow-hidden shadow-xs">
+                      <div className="p-4 bg-[#fff8f5] border-b border-[#eee0d6] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div>
+                          <h4 className="font-bold text-sm text-[#211a14]">
+                            Lista Prioritária de Cobrança ({collectionsQueue.length})
+                          </h4>
+                          <p className="text-[11px] text-[#5c3f42]">
+                            Propinas por liquidar ordenadas por antiguidade de vencimento
+                          </p>
+                        </div>
+                        <span className="text-xs font-extrabold text-amber-800 tabular-nums">
+                          Total em aberto: Kz {metrics.totalPending.toLocaleString('pt-PT')}
+                        </span>
+                      </div>
+
+                      {collectionsQueue.length === 0 ? (
+                        <div className="p-8 text-center text-xs text-emerald-700 font-bold">
+                          Nenhuma fatura em atraso ou pendente! Todas as mensalidades estão liquidadas.
+                        </div>
+                      ) : (
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left text-xs">
+                            <thead className="bg-[#fff8f5] border-b border-[#eee0d6] text-[#5c3f42] font-bold uppercase text-[10px]">
+                              <tr>
+                                <th className="p-3.5">Fatura</th>
+                                <th className="p-3.5">Criança & Encarregado</th>
+                                <th className="p-3.5">Descrição</th>
+                                <th className="p-3.5">Vencimento / Atraso</th>
+                                <th className="p-3.5 text-right">Valor (Kz)</th>
+                                <th className="p-3.5 text-right">Ações</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-[#eee0d6]">
+                              {collectionsQueue.map(({ record, daysOverdue }) => (
+                                <tr key={record.id} className="hover:bg-[#fff1e7]/70">
+                                  <td className="p-3.5 font-mono font-bold text-[#211a14]">
+                                    {record.invoice_number}
+                                  </td>
+                                  <td className="p-3.5">
+                                    <span className="font-bold text-[#211a14] block">{record.student_name}</span>
+                                    <span className="text-[11px] text-[#5c3f42]">
+                                      {record.guardian_name} · NIF {record.nif}
+                                    </span>
+                                  </td>
+                                  <td className="p-3.5 text-[#5c3f42]">{record.description}</td>
+                                  <td className="p-3.5">
+                                    <span className="block font-semibold text-[#211a14]">{record.due_date}</span>
+                                    {daysOverdue > 0 ? (
+                                      <span className="text-[10px] font-bold text-rose-700">
+                                        Em atraso há {daysOverdue} dia(s)
+                                      </span>
+                                    ) : (
+                                      <span className="text-[10px] font-semibold text-emerald-700">
+                                        Dentro do prazo
                                       </span>
                                     )}
                                   </td>
+                                  <td className="p-3.5 text-right font-extrabold text-[#211a14] tabular-nums">
+                                    Kz {Number(record.amount).toLocaleString('pt-PT')}
+                                  </td>
                                   <td className="p-3.5 text-right space-x-1.5 whitespace-nowrap">
-                                    <button
-                                      type="button"
-                                      disabled={isValidating}
-                                      onClick={() => handleValidateFactPlus(record)}
-                                      className="px-2.5 py-1 bg-sky-50 hover:bg-sky-100 text-[#00a6c0] rounded-lg font-bold text-[11px] transition-colors inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
-                                    >
-                                      {isValidating ? (
-                                        <RefreshCw className="w-3 h-3 animate-spin" />
-                                      ) : (
-                                        <ShieldCheck className="w-3 h-3" />
-                                      )}
-                                      <span>{isValidating ? 'A validar...' : 'Validar FactPlus'}</span>
-                                    </button>
-                                    {record.status !== 'Liquidado' && (
+                                    {record.status === 'Pendente' && (
                                       <button
                                         type="button"
-                                        onClick={() => handleMarkInvoicePaid(record)}
-                                        className="px-2.5 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 rounded-lg font-bold text-[11px] transition-colors cursor-pointer"
+                                        onClick={() => handleSendInvoiceReminder(record)}
+                                        className="px-2.5 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 rounded-lg font-bold text-[11px] cursor-pointer"
                                       >
-                                        Liquidar
+                                        Enviar Aviso
                                       </button>
                                     )}
                                     <button
                                       type="button"
-                                      onClick={() => setReceiptModalRecord(record)}
-                                      className="px-2.5 py-1 bg-pink-50 hover:bg-pink-100 text-[#ed145b] rounded-lg font-bold text-[11px] transition-colors inline-flex items-center gap-1 cursor-pointer"
+                                      onClick={() => handleMarkInvoicePaid(record)}
+                                      className="px-2.5 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 rounded-lg font-bold text-[11px] cursor-pointer"
                                     >
-                                      <Printer className="w-3 h-3" />
-                                      <span>Recibo AGT</span>
+                                      Liquidar
                                     </button>
                                   </td>
                                 </tr>
-                              );
-                            })}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
-                  </div>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1859,84 +3526,231 @@ export default function AdminSchoolDashboard({
         </main>
       </div>
 
-      {/* MODAL: RECIBO AGT */}
+      {/* MODAL: FATURA / RECIBO AGT */}
       {receiptModalRecord && (
-        <div role="dialog" aria-modal="true" className="fixed inset-0 z-60 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-lg w-full p-6 space-y-4 shadow-2xl border border-[#eee0d6]">
-            <div className="flex items-center justify-between pb-3 border-b border-[#eee0d6]">
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-60 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+          <div className="print-receipt-sheet bg-white rounded-3xl max-w-xl w-full p-6 space-y-4 shadow-2xl border border-[#eee0d6]">
+            <div className="flex items-start justify-between pb-3 border-b border-[#eee0d6]">
               <div>
-                <h3 className="font-bold text-sm text-[#211a14] font-['Quicksand']">Recibo de Quitação (AGT)</h3>
-                <p className="text-[10px] text-[#5c3f42] font-mono">{receiptModalRecord.invoice_number}</p>
+                <p className="text-[10px] font-extrabold uppercase tracking-wider text-[#ed145b]">
+                  Jardim Escola da Mayelin • NIF 5417208910
+                </p>
+                <h3 className="font-bold text-base text-[#211a14] font-['Quicksand'] mt-0.5">
+                  {getInvoiceDocTypeLabel(receiptModalRecord.invoice_number)} ({receiptModalRecord.invoice_number})
+                </h3>
+                <p className="text-[11px] text-[#5c3f42]">
+                  Luanda, Angola • Secretaria & Tesouraria Escolar
+                  {getInvoiceDocTypeCode(receiptModalRecord.invoice_number) === 'FE'
+                    ? ' • Série Eletrónica AGT'
+                    : ''}
+                </p>
               </div>
-              <button type="button" onClick={() => setReceiptModalRecord(null)} className="p-1 text-[#8c6b6d]">
+              <button
+                type="button"
+                onClick={() => setReceiptModalRecord(null)}
+                className="p-1 text-[#8c6b6d] hover:text-[#211a14] print-hide cursor-pointer"
+                aria-label="Fechar"
+              >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="bg-[#fff8f5] p-4 rounded-2xl border border-[#eee0d6] space-y-2 text-xs">
-              <div className="flex justify-between">
-                <span className="text-[#5c3f42]">Criança:</span>
-                <span className="font-bold text-[#211a14]">{receiptModalRecord.student_name}</span>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-[#fff8f5] p-4 rounded-2xl border border-[#eee0d6] text-xs">
+              <div className="space-y-1">
+                <span className="text-[10px] font-bold uppercase text-[#8c6b6d] block">Dados do Adquirente (AGT)</span>
+                <p className="font-bold text-[#211a14]">{receiptModalRecord.guardian_name}</p>
+                <p className="text-[#5c3f42] font-mono">NIF: {receiptModalRecord.nif}</p>
+                {(receiptModalRecord.client_address || receiptModalRecord.client_city) && (
+                  <p className="text-[#5c3f42]">
+                    {receiptModalRecord.client_address || 'Luanda, Angola'}
+                    {receiptModalRecord.client_city ? ` • ${receiptModalRecord.client_city}` : ''}
+                  </p>
+                )}
+                <p className="text-[#5c3f42]">
+                  Educando: <strong className="text-[#211a14]">{receiptModalRecord.student_name}</strong> ({receiptModalRecord.class_group})
+                </p>
               </div>
-              <div className="flex justify-between">
-                <span className="text-[#5c3f42]">Encarregado / NIF:</span>
-                <span className="font-bold text-[#211a14]">
-                  {receiptModalRecord.guardian_name} (NIF {receiptModalRecord.nif})
-                </span>
+
+              <div className="space-y-1 sm:text-right">
+                <span className="text-[10px] font-bold uppercase text-[#8c6b6d] block">Detalhes Fiscais</span>
+                <p className="text-[#5c3f42]">
+                  Vencimento: <strong className="text-[#211a14]">{receiptModalRecord.due_date}</strong>
+                </p>
+                <p className="text-[#5c3f42]">
+                  Método: <strong className="text-[#211a14]">{receiptModalRecord.payment_method}</strong>
+                </p>
+                {receiptModalRecord.paid_date && (
+                  <p className="text-emerald-700 font-bold">Liquidado em: {receiptModalRecord.paid_date}</p>
+                )}
+                {receiptModalRecord.factplus_reference && (
+                  <p className="text-[#00a6c0] font-mono font-bold">
+                    Ref. FactPlus (AGT): {receiptModalRecord.factplus_reference}
+                  </p>
+                )}
+                {receiptModalRecord.factplus_status && (
+                  <p className="text-[#5c3f42] font-semibold">
+                    Estado FactPlus: {receiptModalRecord.factplus_status}
+                  </p>
+                )}
               </div>
-              <div className="flex justify-between pt-2 border-t border-[#eee0d6] text-sm">
-                <span className="font-bold text-[#211a14]">Valor:</span>
-                <span className="font-extrabold text-emerald-700">
-                  Kz {Number(receiptModalRecord.amount).toLocaleString('pt-PT')}
+            </div>
+
+            <div className="rounded-2xl border border-[#eee0d6] overflow-hidden text-xs">
+              <table className="w-full text-left">
+                <thead className="bg-[#faebe1]/70 text-[#5c3f42] text-[10px] uppercase font-bold">
+                  <tr>
+                    <th className="p-3">Descrição do Serviço</th>
+                    <th className="p-3 text-center">Qtd</th>
+                    <th className="p-3 text-center">IVA</th>
+                    <th className="p-3 text-right">
+                      Total ({receiptModalRecord.currency || 'Kz'})
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr className="border-t border-[#eee0d6]">
+                    <td className="p-3 font-semibold text-[#211a14]">
+                      <span>{receiptModalRecord.description}</span>
+                      {receiptModalRecord.item_code && (
+                        <span className="block text-[10px] font-mono text-[#8c6b6d]">
+                          Cód: {receiptModalRecord.item_code}
+                        </span>
+                      )}
+                    </td>
+                    <td className="p-3 text-center text-[#5c3f42]">
+                      {Number(receiptModalRecord.quantity || 1)}
+                    </td>
+                    <td className="p-3 text-center text-[#5c3f42]">
+                      {Number(receiptModalRecord.tax_rate || 0) === 0
+                        ? `Isento (${receiptModalRecord.tax_exemption_code || 'M10'})`
+                        : `${Number(receiptModalRecord.tax_rate)}%`}
+                    </td>
+                    <td className="p-3 text-right font-bold text-[#211a14] tabular-nums">
+                      {receiptModalRecord.currency && receiptModalRecord.currency !== 'AOA'
+                        ? receiptModalRecord.currency
+                        : 'Kz'}{' '}
+                      {Number(receiptModalRecord.amount).toLocaleString('pt-PT')}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2 border-t border-[#eee0d6]">
+              <div className="text-[11px] text-[#5c3f42] space-y-0.5">
+                <p>
+                  {Number(receiptModalRecord.tax_rate || 0) === 0
+                    ? `Isento de IVA nos termos do CIVA (Código AGT ${receiptModalRecord.tax_exemption_code || 'M10'}).`
+                    : `Regime de IVA aplicado à taxa de ${Number(receiptModalRecord.tax_rate)}% (AGT).`}
+                </p>
+                <p className="font-mono text-[10px]">IBAN Escolar (BAI): AO06.0040.0000.9182.7364.1018.4</p>
+              </div>
+              <div className="sm:text-right shrink-0">
+                <span className="text-[10px] font-bold uppercase text-[#8c6b6d] block">Total Geral</span>
+                <span className="text-lg font-extrabold text-emerald-700 tabular-nums">
+                  {receiptModalRecord.currency && receiptModalRecord.currency !== 'AOA'
+                    ? receiptModalRecord.currency
+                    : 'Kz'}{' '}
+                  {Number(receiptModalRecord.amount).toLocaleString('pt-PT')}
                 </span>
               </div>
             </div>
-            <div className="flex justify-end gap-2">
+
+            <div className="flex justify-end gap-2 pt-2 print-hide">
+              <button
+                type="button"
+                onClick={() => setReceiptModalRecord(null)}
+                className="px-4 py-2 bg-[#faebe1] text-[#5c3f42] rounded-xl text-xs font-bold cursor-pointer"
+              >
+                Fechar
+              </button>
               <button
                 type="button"
                 onClick={() => {
                   window.print();
-                  setReceiptModalRecord(null);
                 }}
                 className="px-4 py-2 bg-[#211a14] text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer"
               >
                 <Printer className="w-3.5 h-3.5" />
-                <span>Imprimir</span>
+                <span>Imprimir / Guardar PDF</span>
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* MODAL: SAF-T */}
+      {/* MODAL: SAF-T (AO) XML REAL */}
       {saftModalOpen && (
         <div role="dialog" aria-modal="true" className="fixed inset-0 z-60 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl border border-[#eee0d6]">
             <div className="flex items-center justify-between pb-3 border-b border-[#eee0d6]">
               <div className="flex items-center gap-2">
                 <FileCode className="w-5 h-5 text-[#ed145b]" />
-                <h3 className="font-bold text-sm text-[#211a14] font-['Quicksand']">Exportação SAF-T (AO)</h3>
+                <h3 className="font-bold text-sm text-[#211a14] font-['Quicksand']">Exportação SAF-T (AO) XML</h3>
               </div>
-              <button type="button" onClick={() => setSaftModalOpen(false)} className="p-1 text-[#8c6b6d]">
+              <button type="button" onClick={() => setSaftModalOpen(false)} className="p-1 text-[#8c6b6d] cursor-pointer">
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <p className="text-xs text-[#5c3f42]">
-              Pronto para exportar {financialRecords.length} registos de faturação em Kwanzas (Kz).
-            </p>
+
+            <div className="space-y-3 text-xs">
+              <p className="text-[#5c3f42]">
+                Gera o ficheiro XML no padrão <strong>SAF-T Angola (v1.01_01)</strong> com cabeçalho institucional, tabela de clientes e linhas com isenção M10 (Ensino).
+              </p>
+
+              <div>
+                <label className="font-bold text-[#5c3f42] block mb-1">Âmbito dos Documentos a Exportar</label>
+                <select
+                  value={saftScope}
+                  onChange={(e) => setSaftScope(e.target.value as 'todas' | 'liquidadas' | 'factplus')}
+                  className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-white"
+                >
+                  <option value="todas">Todas as faturas emitidas ({financialRecords.length})</option>
+                  <option value="liquidadas">
+                    Apenas faturas liquidadas ({financialRecords.filter((r) => r.status === 'Liquidado').length})
+                  </option>
+                  <option value="factplus">
+                    Apenas certificadas / validadas na FactPlus ({certifiedInvoicesCount})
+                  </option>
+                </select>
+              </div>
+
+              <div className="bg-[#fff8f5] rounded-2xl border border-[#eee0d6] p-3.5 space-y-1">
+                <div className="flex justify-between">
+                  <span className="text-[#5c3f42]">Documentos selecionados:</span>
+                  <strong className="text-[#211a14]">{saftFilteredRecords.length}</strong>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-[#5c3f42]">Volume total:</span>
+                  <strong className="text-[#211a14]">
+                    Kz {saftFilteredRecords.reduce((s, r) => s + Number(r.amount || 0), 0).toLocaleString('pt-PT')}
+                  </strong>
+                </div>
+              </div>
+            </div>
+
             <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setSaftModalOpen(false)} className="px-4 py-2 bg-[#faebe1] text-[#5c3f42] rounded-xl text-xs font-bold">
+              <button
+                type="button"
+                onClick={() => setSaftModalOpen(false)}
+                className="px-4 py-2 bg-[#faebe1] text-[#5c3f42] rounded-xl text-xs font-bold cursor-pointer"
+              >
                 Fechar
               </button>
               <button
                 type="button"
+                disabled={saftFilteredRecords.length === 0}
                 onClick={() => {
-                  showToast('Exportação SAF-T preparada com os registos atuais.');
+                  const xml = buildSaftAoXml(saftFilteredRecords);
+                  const monthTag = new Date().toISOString().slice(0, 7);
+                  downloadXmlFile(`SAFT_AO_Mayelin_${monthTag}.xml`, xml);
+                  showToast(`Ficheiro SAF-T (AO) com ${saftFilteredRecords.length} fatura(s) descarregado.`);
                   setSaftModalOpen(false);
                 }}
-                className="px-4 py-2 bg-[#ed145b] text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                className="px-4 py-2 bg-[#ed145b] text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
                 <Download className="w-3.5 h-3.5" />
-                <span>Exportar</span>
+                <span>Descarregar XML</span>
               </button>
             </div>
           </div>
@@ -2245,42 +4059,146 @@ export default function AdminSchoolDashboard({
 
       {/* MODAL: EMITIR FATURA */}
       {addInvoiceModalOpen && (
-        <div role="dialog" aria-modal="true" className="fixed inset-0 z-60 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl border border-[#eee0d6]">
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-60 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-3xl max-w-2xl w-full max-h-[92vh] overflow-y-auto p-6 space-y-4 shadow-2xl border border-[#eee0d6]">
             <div className="flex items-center justify-between pb-3 border-b border-[#eee0d6]">
-              <h3 className="font-bold text-sm text-[#211a14] font-['Quicksand']">Emitir Fatura de Propina (Kz)</h3>
-              <button type="button" onClick={() => setAddInvoiceModalOpen(false)} className="p-1 text-[#8c6b6d]">
+              <h3 className="font-bold text-sm text-[#211a14] font-['Quicksand']">Emitir Fatura / Documento Fiscal (Kz)</h3>
+              <button type="button" onClick={() => setAddInvoiceModalOpen(false)} className="p-1 text-[#8c6b6d] cursor-pointer">
                 <X className="w-4 h-4" />
               </button>
             </div>
             <form onSubmit={handleCreateInvoice} className="space-y-3 text-xs">
-              {studentsList.length > 0 && (
-                <div>
-                  <label className="font-bold text-[#5c3f42] block mb-1">Selecionar Criança Matriculada</label>
-                  <select
-                    value={invStudentId}
-                    onChange={(e) => {
-                      const st = studentsList.find((s) => s.id === e.target.value);
-                      setInvStudentId(e.target.value);
-                      if (st) {
-                        setInvStudentName(st.name);
-                        setInvGuardianName(st.responsible_name);
-                        setInvClassGroup(st.classroom_name);
-                      }
+              <div>
+                <span className="font-bold text-[#5c3f42] block mb-1.5">Modo de Emissão</span>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInvElectronicMode(false);
+                      if (invDocPrefix === 'FE') setInvDocPrefix('FT');
                     }}
-                    className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-white"
+                    className={`p-2.5 rounded-xl border text-left transition-colors cursor-pointer ${
+                      !invElectronicMode
+                        ? 'border-[#211a14] bg-[#fff8f5] text-[#211a14]'
+                        : 'border-[#eee0d6] bg-white text-[#5c3f42] hover:bg-[#fff8f5]'
+                    }`}
                   >
-                    <option value="">-- Preencher manualmente --</option>
-                    {studentsList.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.name} ({s.classroom_name})
-                      </option>
-                    ))}
-                  </select>
+                    <p className="font-bold text-xs flex items-center gap-1.5">
+                      <FileText className="w-3.5 h-3.5 text-[#ed145b]" />
+                      <span>Faturação Normal</span>
+                    </p>
+                    <p className="text-[10px] opacity-80 mt-0.5">Séries FT, FR ou Proforma (PP)</p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInvElectronicMode(true);
+                      setInvDocPrefix('FE');
+                    }}
+                    className={`p-2.5 rounded-xl border text-left transition-colors cursor-pointer ${
+                      invElectronicMode
+                        ? 'border-[#00a6c0] bg-sky-50 text-sky-950'
+                        : 'border-[#eee0d6] bg-white text-[#5c3f42] hover:bg-sky-50/40'
+                    }`}
+                  >
+                    <p className="font-bold text-xs flex items-center gap-1.5">
+                      <ShieldCheck className="w-3.5 h-3.5 text-[#00a6c0]" />
+                      <span>Faturação Eletrónica (FE)</span>
+                    </p>
+                    <p className="text-[10px] opacity-80 mt-0.5">Série FE-AGT + certificação FactPlus</p>
+                  </button>
+                </div>
+              </div>
+
+              {invElectronicMode && (
+                <div className="p-3 rounded-2xl bg-sky-50/80 border border-sky-200 text-sky-950 space-y-1.5">
+                  <div className="flex items-start gap-2">
+                    <ShieldCheck className="w-4 h-4 text-[#00a6c0] shrink-0 mt-0.5" />
+                    <div className="text-[11px] leading-snug">
+                      <p className="font-bold">
+                        Modo Faturação Eletrónica (FE) • Conformidade AGT via FactPlus
+                      </p>
+                      <p className="opacity-90 mt-0.5">
+                        {factPlusStatus?.configured
+                          ? `Ligação ativa (${factPlusStatus.apiUrl}): o documento será transmitido e certificado imediatamente na emissão.`
+                          : 'Pré-validação AGT local automática ativa. Adicione FACTPLUS_API_KEY nas definições do servidor para certificação online imediata.'}
+                      </p>
+                    </div>
+                  </div>
                 </div>
               )}
 
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {studentsList.length > 0 && (
+                  <div>
+                    <label className="font-bold text-[#5c3f42] block mb-1">Criança Matriculada</label>
+                    <select
+                      value={invStudentId}
+                      onChange={(e) => {
+                        const st = studentsList.find((s) => s.id === e.target.value);
+                        setInvStudentId(e.target.value);
+                        if (st) {
+                          setInvStudentName(st.name);
+                          setInvGuardianName(st.responsible_name);
+                          setInvClassGroup(st.classroom_name);
+                        }
+                      }}
+                      className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-white"
+                    >
+                      <option value="">-- Preencher manualmente --</option>
+                      {studentsList.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.name} ({s.classroom_name})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {!invElectronicMode ? (
+                  <div>
+                    <label className="font-bold text-[#5c3f42] block mb-1">Tipo de Documento</label>
+                    <select
+                      value={invDocPrefix}
+                      onChange={(e) => {
+                        const val = e.target.value as 'FT' | 'FR' | 'PP' | 'FE';
+                        if (val === 'FE') {
+                          setInvElectronicMode(true);
+                          setInvDocPrefix('FE');
+                        } else {
+                          setInvDocPrefix(val);
+                        }
+                      }}
+                      className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-white"
+                    >
+                      <option value="FT">Fatura (FT) — Pagamento Pendente</option>
+                      <option value="FR">Fatura-Recibo (FR) — Liquidada na Hora</option>
+                      <option value="PP">Fatura Proforma (PP)</option>
+                      <option value="FE">Fatura Eletrónica (FE) — AGT</option>
+                    </select>
+                  </div>
+                ) : (
+                  <div>
+                    <label className="font-bold text-[#5c3f42] block mb-1">Tipo Fiscal na FactPlus (AGT)</label>
+                    <select
+                      value={invFactPlusDocType}
+                      onChange={(e) => {
+                        const val = e.target.value as 'factura' | 'factura-recibo' | 'proforma';
+                        setInvFactPlusDocType(val);
+                        setInvInitialStatus(val === 'factura-recibo' ? 'Liquidado' : 'Pendente');
+                      }}
+                      className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-white"
+                    >
+                      <option value="factura">Factura Eletrónica (FE) — Pagamento Pendente</option>
+                      <option value="factura-recibo">Factura-Recibo Eletrónica (FE) — Liquidada</option>
+                      <option value="proforma">Factura Proforma Eletrónica</option>
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <div>
                   <label className="font-bold text-[#5c3f42] block mb-1">Nome da Criança *</label>
                   <input
@@ -2292,7 +4210,7 @@ export default function AdminSchoolDashboard({
                   />
                 </div>
                 <div>
-                  <label className="font-bold text-[#5c3f42] block mb-1">Encarregado *</label>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Encarregado / Adquirente *</label>
                   <input
                     type="text"
                     required
@@ -2303,19 +4221,19 @@ export default function AdminSchoolDashboard({
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                 <div>
-                  <label className="font-bold text-[#5c3f42] block mb-1">NIF</label>
+                  <label className="font-bold text-[#5c3f42] block mb-1">NIF (AGT: 9-10 dígitos ou 999999999)</label>
                   <input
                     type="text"
                     value={invNif}
                     onChange={(e) => setInvNif(e.target.value)}
                     placeholder="999999999"
-                    className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6] font-mono"
                   />
                 </div>
                 <div>
-                  <label className="font-bold text-[#5c3f42] block mb-1">Montante (Kz) *</label>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Preço Unitário ({invCurrency}) *</label>
                   <input
                     type="number"
                     min={1}
@@ -2325,21 +4243,203 @@ export default function AdminSchoolDashboard({
                     className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
                   />
                 </div>
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Quantidade</label>
+                  <input
+                    type="number"
+                    min={1}
+                    step={1}
+                    value={invQuantity}
+                    onChange={(e) => setInvQuantity(e.target.value)}
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
+                  />
+                </div>
               </div>
 
               <div>
-                <label className="font-bold text-[#5c3f42] block mb-1">Descrição</label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="font-bold text-[#5c3f42]">Descrição do Serviço *</label>
+                  <span className="text-[10px] text-[#8c6b6d]">
+                    {invTaxRate === 0 ? `Isento IVA (${invTaxExemptionCode})` : `IVA ${invTaxRate}%`}
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5 mb-2">
+                  {[
+                    { label: 'Propina Berçário', amount: '165000', code: 'PROP-BERC' },
+                    { label: 'Propina Maternal', amount: '150000', code: 'PROP-MAT' },
+                    { label: 'Propina Jardim', amount: '145000', code: 'PROP-JARD' },
+                    { label: 'Alimentação & Lanches', amount: '45000', code: 'ALIM-EDU' },
+                    { label: 'Matrícula / Inscrição', amount: '95000', code: 'MATR-EDU' }
+                  ].map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => {
+                        setInvDescription(preset.label);
+                        setInvAmount(preset.amount);
+                        setInvItemCode(preset.code);
+                      }}
+                      className="px-2 py-1 rounded-lg bg-[#fff8f5] hover:bg-[#faebe1] border border-[#eee0d6] text-[10px] font-bold text-[#5c3f42] cursor-pointer"
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
                 <input
                   type="text"
+                  required
                   value={invDescription}
                   onChange={(e) => setInvDescription(e.target.value)}
                   className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
                 />
               </div>
 
+              {invElectronicMode && (
+                <div className="p-3.5 rounded-2xl bg-[#fff8f5] border border-[#eee0d6] space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-[11px] uppercase tracking-wider text-[#5c3f42]">
+                      Campos Obrigatórios de Conformidade Fiscal (AGT)
+                    </span>
+                    <span className="text-[10px] font-bold text-[#00a6c0]">FactPlus API</span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <div>
+                      <label className="font-bold text-[#5c3f42] block mb-1">Morada Fiscal *</label>
+                      <input
+                        type="text"
+                        required
+                        value={invClientAddress}
+                        onChange={(e) => setInvClientAddress(e.target.value)}
+                        placeholder="Luanda, Angola"
+                        className="w-full p-2 rounded-xl border border-[#eee0d6] bg-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="font-bold text-[#5c3f42] block mb-1">Cidade / Província *</label>
+                      <input
+                        type="text"
+                        required
+                        value={invClientCity}
+                        onChange={(e) => setInvClientCity(e.target.value)}
+                        placeholder="Luanda"
+                        className="w-full p-2 rounded-xl border border-[#eee0d6] bg-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="font-bold text-[#5c3f42] block mb-1">Código Artigo / Serviço</label>
+                      <input
+                        type="text"
+                        value={invItemCode}
+                        onChange={(e) => setInvItemCode(e.target.value)}
+                        placeholder="PROP-EDU"
+                        className="w-full p-2 rounded-xl border border-[#eee0d6] bg-white font-mono"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <div>
+                      <label className="font-bold text-[#5c3f42] block mb-1">Taxa de IVA (AGT)</label>
+                      <select
+                        value={invTaxRate}
+                        onChange={(e) => setInvTaxRate(Number(e.target.value))}
+                        className="w-full p-2 rounded-xl border border-[#eee0d6] bg-white"
+                      >
+                        <option value={0}>0% — Isento de IVA</option>
+                        <option value={5}>5% — Taxa Reduzida</option>
+                        <option value={7}>7% — Regime Simplificado</option>
+                        <option value={14}>14% — Taxa Geral CIVA</option>
+                      </select>
+                    </div>
+
+                    {invTaxRate === 0 ? (
+                      <div>
+                        <label className="font-bold text-[#5c3f42] block mb-1">Motivo de Isenção AGT *</label>
+                        <select
+                          value={invTaxExemptionCode}
+                          onChange={(e) => setInvTaxExemptionCode(e.target.value)}
+                          className="w-full p-2 rounded-xl border border-[#eee0d6] bg-white"
+                        >
+                          <option value="M10">M10 — Ensino / Educação (Art.º 12.º)</option>
+                          <option value="M11">M11 — Saúde / Assistência</option>
+                          <option value="M02">M02 — Não Sujeição</option>
+                          <option value="M00">M00 — Regime Simplificado</option>
+                        </select>
+                      </div>
+                    ) : (
+                      <div>
+                        <label className="font-bold text-[#5c3f42] block mb-1">Retenção na Fonte</label>
+                        <select
+                          value={invRetentionRate}
+                          onChange={(e) => setInvRetentionRate(Number(e.target.value))}
+                          className="w-full p-2 rounded-xl border border-[#eee0d6] bg-white"
+                        >
+                          <option value={0}>0% — Sem Retenção</option>
+                          <option value={6.5}>6.5% — Serviços (II / IRT)</option>
+                        </select>
+                      </div>
+                    )}
+
+                    <div>
+                      <label className="font-bold text-[#5c3f42] block mb-1">Moeda</label>
+                      <select
+                        value={invCurrency}
+                        onChange={(e) => setInvCurrency(e.target.value as 'AOA' | 'USD' | 'EUR')}
+                        className="w-full p-2 rounded-xl border border-[#eee0d6] bg-white"
+                      >
+                        <option value="AOA">AOA — Kwanza</option>
+                        <option value="USD">USD — Dólar</option>
+                        <option value="EUR">EUR — Euro</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div>
+                      <label className="font-bold text-[#5c3f42] block mb-1">E-mail Cliente (Opcional)</label>
+                      <input
+                        type="email"
+                        value={invClientEmail}
+                        onChange={(e) => setInvClientEmail(e.target.value)}
+                        placeholder="encarregado@exemplo.ao"
+                        className="w-full p-2 rounded-xl border border-[#eee0d6] bg-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="font-bold text-[#5c3f42] block mb-1">Observações Fiscais (Opcional)</label>
+                      <input
+                        type="text"
+                        value={invObservation}
+                        onChange={(e) => setInvObservation(e.target.value)}
+                        placeholder="Ex: Referente ao período letivo"
+                        className="w-full p-2 rounded-xl border border-[#eee0d6] bg-white"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="pt-2 border-t border-[#eee0d6] flex items-center justify-between text-[11px]">
+                    <span className="text-[#5c3f42]">
+                      Total Calculado ({Math.max(1, Number(invQuantity) || 1)} × {Number(invAmount || 0).toLocaleString('pt-PT')} + {invTaxRate}% IVA):
+                    </span>
+                    <strong className="text-sm text-[#00a6c0] tabular-nums">
+                      {invCurrency === 'AOA' ? 'Kz' : invCurrency}{' '}
+                      {(
+                        Math.round(
+                          (Number(invAmount) || 0) *
+                            Math.max(1, Number(invQuantity) || 1) *
+                            (1 + invTaxRate / 100) *
+                            100
+                        ) / 100
+                      ).toLocaleString('pt-PT')}
+                    </strong>
+                  </div>
+                </div>
+              )}
+
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className="font-bold text-[#5c3f42] block mb-1">Método</label>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Método de Pagamento</label>
                   <select
                     value={invMethod}
                     onChange={(e) => setInvMethod(e.target.value)}
@@ -2352,9 +4452,9 @@ export default function AdminSchoolDashboard({
                   </select>
                 </div>
                 <div>
-                  <label className="font-bold text-[#5c3f42] block mb-1">Vencimento</label>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Data de Vencimento</label>
                   <input
-                    type="text"
+                    type="date"
                     value={invDueDate}
                     onChange={(e) => setInvDueDate(e.target.value)}
                     className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
@@ -2363,15 +4463,177 @@ export default function AdminSchoolDashboard({
               </div>
 
               <div className="flex justify-end gap-2 pt-2">
-                <button type="button" onClick={() => setAddInvoiceModalOpen(false)} className="px-4 py-2 bg-[#faebe1] text-[#5c3f42] rounded-xl font-bold">
+                <button type="button" onClick={() => setAddInvoiceModalOpen(false)} className="px-4 py-2 bg-[#faebe1] text-[#5c3f42] rounded-xl font-bold cursor-pointer">
                   Cancelar
                 </button>
                 <button
                   type="submit"
                   disabled={submitting}
-                  className="px-4 py-2 bg-[#ed145b] text-white rounded-xl font-bold hover:bg-pink-600 cursor-pointer disabled:opacity-60"
+                  className={`px-4 py-2 text-white rounded-xl font-bold cursor-pointer disabled:opacity-60 flex items-center gap-1.5 ${
+                    invElectronicMode
+                      ? 'bg-[#00a6c0] hover:bg-sky-700'
+                      : 'bg-[#ed145b] hover:bg-pink-600'
+                  }`}
                 >
-                  {submitting ? 'A emitir...' : 'Emitir Fatura'}
+                  {invElectronicMode && <ShieldCheck className="w-3.5 h-3.5" />}
+                  <span>
+                    {submitting
+                      ? 'A emitir...'
+                      : invElectronicMode
+                      ? 'Emitir Fatura Eletrónica (FE)'
+                      : 'Emitir Documento'}
+                  </span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: FATURAÇÃO EM LOTE (MENSALIDADES) */}
+      {batchInvoiceModalOpen && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-60 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-3xl max-w-lg w-full p-6 space-y-4 shadow-2xl border border-[#eee0d6]">
+            <div className="flex items-center justify-between pb-3 border-b border-[#eee0d6]">
+              <div className="flex items-center gap-2">
+                <Layers className="w-5 h-5 text-[#00a6c0]" />
+                <h3 className="font-bold text-sm text-[#211a14] font-['Quicksand']">
+                  Faturação em Lote (Mensalidades)
+                </h3>
+              </div>
+              <button type="button" onClick={() => setBatchInvoiceModalOpen(false)} className="p-1 text-[#8c6b6d] cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleBatchCreateInvoices} className="space-y-3 text-xs">
+              <p className="text-[#5c3f42]">
+                Emite automaticamente uma fatura sequencial para cada criança matriculada na turma selecionada. Crianças que já possuam fatura com a mesma descrição são ignoradas para evitar duplicação.
+              </p>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Turma Alvo</label>
+                  <select
+                    value={batchClassFilter}
+                    onChange={(e) => setBatchClassFilter(e.target.value)}
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-white"
+                  >
+                    <option value="todas">Todas as turmas ({studentsList.length} crianças)</option>
+                    {classesList.map((c) => {
+                      const count = studentsList.filter((s) => s.classroom_name === c.name).length;
+                      return (
+                        <option key={c.id} value={c.name}>
+                          {c.name} ({count} crianças)
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Série / Modo de Emissão</label>
+                  <select
+                    value={batchDocPrefix}
+                    onChange={(e) => setBatchDocPrefix(e.target.value as 'FT' | 'FR' | 'PP' | 'FE')}
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-white"
+                  >
+                    <option value="FT">Fatura Normal (FT)</option>
+                    <option value="FE">Fatura Eletrónica (FE — AGT)</option>
+                    <option value="PP">Proforma (PP)</option>
+                  </select>
+                </div>
+              </div>
+
+              {batchDocPrefix === 'FE' && (
+                <div className="p-2.5 rounded-xl bg-sky-50 border border-sky-200 text-sky-950 text-[11px] flex items-center gap-2">
+                  <ShieldCheck className="w-4 h-4 text-[#00a6c0] shrink-0" />
+                  <span>
+                    As faturas serão geradas na série eletrónica <strong>FE</strong> com pré-validação AGT, prontas para transmissão individual via FactPlus.
+                  </span>
+                </div>
+              )}
+
+              <div>
+                <label className="font-bold text-[#5c3f42] block mb-1">Descrição da Mensalidade *</label>
+                <input
+                  type="text"
+                  required
+                  value={batchDescription}
+                  onChange={(e) => setBatchDescription(e.target.value)}
+                  placeholder="Ex: Mensalidade Dezembro 2026"
+                  className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Valor Unitário (Kz) *</label>
+                  <input
+                    type="number"
+                    min={1}
+                    required
+                    value={batchAmount}
+                    onChange={(e) => setBatchAmount(e.target.value)}
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
+                  />
+                </div>
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Método Padrão</label>
+                  <select
+                    value={batchMethod}
+                    onChange={(e) => setBatchMethod(e.target.value)}
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-white"
+                  >
+                    <option>Multicaixa Express (MCX)</option>
+                    <option>Referência Multicaixa</option>
+                    <option>Transferência Bancária (AO06)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Vencimento</label>
+                  <input
+                    type="date"
+                    value={batchDueDate}
+                    onChange={(e) => setBatchDueDate(e.target.value)}
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
+                  />
+                </div>
+              </div>
+
+              <div className="bg-[#fff8f5] p-3 rounded-2xl border border-[#eee0d6] flex items-center justify-between">
+                <span className="text-[#5c3f42]">
+                  Abrangência selecionada:{' '}
+                  <strong className="text-[#211a14]">
+                    {batchClassFilter === 'todas'
+                      ? studentsList.length
+                      : studentsList.filter((s) => s.classroom_name === batchClassFilter).length}{' '}
+                    criança(s)
+                  </strong>
+                </span>
+                <span className="font-bold text-[#00a6c0]">
+                  Kz {(
+                    (batchClassFilter === 'todas'
+                      ? studentsList.length
+                      : studentsList.filter((s) => s.classroom_name === batchClassFilter).length) *
+                    (Number(batchAmount) || 0)
+                  ).toLocaleString('pt-PT')}
+                </span>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setBatchInvoiceModalOpen(false)}
+                  className="px-4 py-2 bg-[#faebe1] text-[#5c3f42] rounded-xl font-bold cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={submitting || studentsList.length === 0}
+                  className="px-4 py-2 bg-[#00a6c0] text-white rounded-xl font-bold hover:bg-sky-700 cursor-pointer disabled:opacity-60"
+                >
+                  {submitting ? 'A gerar lote...' : 'Emitir Faturas em Lote'}
                 </button>
               </div>
             </form>
@@ -2707,6 +4969,297 @@ export default function AdminSchoolDashboard({
                   Configure a variável secreta <span className="font-mono font-bold">FACTPLUS_API_KEY</span> no servidor para consultar referências online.
                 </p>
               )}
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: REGISTAR DESPESA / FOLHA SALARIAL */}
+      {addExpenseModalOpen && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-60 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-3xl max-w-lg w-full p-6 space-y-4 shadow-2xl border border-[#eee0d6]">
+            <div className="flex items-center justify-between pb-3 border-b border-[#eee0d6]">
+              <div className="flex items-center gap-2">
+                <TrendingDown className="w-5 h-5 text-[#ed145b]" />
+                <h3 className="font-bold text-sm text-[#211a14] font-['Quicksand']">
+                  Registar Despesa Escolar / Folha Salarial
+                </h3>
+              </div>
+              <button type="button" onClick={() => setAddExpenseModalOpen(false)} className="p-1 text-[#8c6b6d] cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleCreateExpense} className="space-y-3 text-xs">
+              <div>
+                <span className="font-bold text-[#5c3f42] block mb-1">Atalhos Comuns</span>
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    {
+                      label: 'Folha Salarial Tias',
+                      cat: 'Folha Salarial & Tias' as ExpenseCategory,
+                      desc: 'Vencimentos Mensais Equipa Pedagógica',
+                      sup: 'Equipa Jardim Escola Mayelin'
+                    },
+                    {
+                      label: 'Cabaz Alimentar Cantina',
+                      cat: 'Alimentação & Cantina' as ExpenseCategory,
+                      desc: 'Compras Semanais Refeitório & Lanches',
+                      sup: 'Fornecedor Alimentar'
+                    },
+                    {
+                      label: 'Renda / Água / Energia',
+                      cat: 'Renda, Água & Energia' as ExpenseCategory,
+                      desc: 'Fatura Mensal ENDE / EPAL / Arrendamento',
+                      sup: 'Serviços Essenciais'
+                    },
+                    {
+                      label: 'Material Didático',
+                      cat: 'Material Pedagógico' as ExpenseCategory,
+                      desc: 'Jogos Lúdicos, Tintas e Papéis',
+                      sup: 'Papelaria Escolar'
+                    }
+                  ].map((p) => (
+                    <button
+                      key={p.label}
+                      type="button"
+                      onClick={() => {
+                        setExpCategory(p.cat);
+                        setExpDescription(p.desc);
+                        setExpSupplierName(p.sup);
+                      }}
+                      className="px-2 py-1 rounded-lg bg-[#fff8f5] hover:bg-[#faebe1] border border-[#eee0d6] text-[10px] font-bold text-[#5c3f42] cursor-pointer"
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Categoria *</label>
+                  <select
+                    value={expCategory}
+                    onChange={(e) => setExpCategory(e.target.value as ExpenseCategory)}
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-white"
+                  >
+                    <option value="Folha Salarial & Tias">Folha Salarial & Tias</option>
+                    <option value="Alimentação & Cantina">Alimentação & Cantina</option>
+                    <option value="Material Pedagógico">Material Pedagógico</option>
+                    <option value="Renda, Água & Energia">Renda, Água & Energia</option>
+                    <option value="Manutenção & Limpeza">Manutenção & Limpeza</option>
+                    <option value="Impostos & Segurança Social">Impostos & Segurança Social</option>
+                    <option value="Outros Custos">Outros Custos</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Estado do Pagamento</label>
+                  <select
+                    value={expStatus}
+                    onChange={(e) => setExpStatus(e.target.value as 'Pago' | 'Agendado' | 'Pendente')}
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-white"
+                  >
+                    <option value="Pago">Pago (Efetuado)</option>
+                    <option value="Agendado">Agendado</option>
+                    <option value="Pendente">Por Pagar (Pendente)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Fornecedor / Colaborador *</label>
+                  <input
+                    type="text"
+                    required
+                    value={expSupplierName}
+                    onChange={(e) => setExpSupplierName(e.target.value)}
+                    placeholder="Ex: Kero Comercial / Tia Clara"
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
+                  />
+                </div>
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">NIF do Fornecedor (Opcional)</label>
+                  <input
+                    type="text"
+                    value={expSupplierNif}
+                    onChange={(e) => setExpSupplierNif(e.target.value)}
+                    placeholder="541..."
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6] font-mono"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="font-bold text-[#5c3f42] block mb-1">Descrição da Despesa *</label>
+                <input
+                  type="text"
+                  required
+                  value={expDescription}
+                  onChange={(e) => setExpDescription(e.target.value)}
+                  placeholder="Ex: Vencimento Novembro 2026 / Frutas e Laticínios"
+                  className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Montante (Kz) *</label>
+                  <input
+                    type="number"
+                    min={1}
+                    required
+                    value={expAmount}
+                    onChange={(e) => setExpAmount(e.target.value)}
+                    placeholder="120000"
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
+                  />
+                </div>
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Método</label>
+                  <select
+                    value={expMethod}
+                    onChange={(e) => setExpMethod(e.target.value)}
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-white"
+                  >
+                    <option>Transferência Bancária (AO06)</option>
+                    <option>Multicaixa Express (MCX)</option>
+                    <option>TPA / Cartão Multicaixa</option>
+                    <option>Numerário / Caixa Pequena</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Data</label>
+                  <input
+                    type="date"
+                    value={expDate}
+                    onChange={(e) => setExpDate(e.target.value)}
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="font-bold text-[#5c3f42] block mb-1">Notas / N.º Fatura Fornecedor (Opcional)</label>
+                <input
+                  type="text"
+                  value={expNotes}
+                  onChange={(e) => setExpNotes(e.target.value)}
+                  placeholder="Ex: Fatura FT-9021 anexada no arquivo físico"
+                  className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setAddExpenseModalOpen(false)}
+                  className="px-4 py-2 bg-[#faebe1] text-[#5c3f42] rounded-xl font-bold cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="px-4 py-2 bg-[#211a14] text-white rounded-xl font-bold hover:bg-[#382b22] cursor-pointer disabled:opacity-60"
+                >
+                  {submitting ? 'A gravar...' : 'Gravar Despesa'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: CONFIRMAR ANULAÇÃO / CANCELAMENTO DE FATURA */}
+      {cancelInvoiceTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="cancel-invoice-modal-title"
+          className="fixed inset-0 z-60 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl border border-[#eee0d6]">
+            <div className="flex items-center justify-between pb-3 border-b border-[#eee0d6]">
+              <div className="flex items-center gap-2">
+                <Ban className="w-5 h-5 text-rose-600" />
+                <h3
+                  id="cancel-invoice-modal-title"
+                  className="font-bold text-sm text-[#211a14] font-['Quicksand']"
+                >
+                  Cancelar Fatura {cancelInvoiceTarget.invoice_number}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setCancelInvoiceTarget(null);
+                  setCancelInvoiceReason('');
+                }}
+                className="p-1 text-[#8c6b6d] hover:text-[#211a14] cursor-pointer"
+                aria-label="Fechar modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-900 space-y-1">
+              <p className="font-bold">
+                {cancelInvoiceTarget.student_name} · Kz{' '}
+                {Number(cancelInvoiceTarget.amount || 0).toLocaleString('pt-PT')}
+              </p>
+              <p className="text-[11px]">
+                Esta ação altera o estado fiscal da fatura para <strong>Cancelada / Anulada</strong>
+                {cancelInvoiceTarget.factplus_reference
+                  ? ` e comunica a anulação à FactPlus (Ref. ${cancelInvoiceTarget.factplus_reference}).`
+                  : '.'}
+              </p>
+            </div>
+
+            <form onSubmit={handleConfirmCancelInvoice} className="space-y-3 text-xs">
+              <div>
+                <label
+                  htmlFor="cancel-invoice-reason"
+                  className="font-bold text-[#5c3f42] block mb-1"
+                >
+                  Motivo do Cancelamento (Opcional)
+                </label>
+                <input
+                  id="cancel-invoice-reason"
+                  type="text"
+                  maxLength={200}
+                  value={cancelInvoiceReason}
+                  onChange={(e) => setCancelInvoiceReason(e.target.value)}
+                  placeholder="Ex: Emissão em duplicado ou correção de NIF"
+                  className="w-full p-2.5 rounded-xl border border-[#eee0d6] focus:outline-none focus:border-rose-500"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCancelInvoiceTarget(null);
+                    setCancelInvoiceReason('');
+                  }}
+                  className="px-4 py-2 bg-[#faebe1] text-[#5c3f42] rounded-xl font-bold cursor-pointer"
+                >
+                  Voltar
+                </button>
+                <button
+                  type="submit"
+                  disabled={cancelingInvoice}
+                  className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                >
+                  {cancelingInvoice ? (
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Ban className="w-3.5 h-3.5" />
+                  )}
+                  <span>{cancelingInvoice ? 'A cancelar...' : 'Confirmar Cancelamento'}</span>
+                </button>
+              </div>
             </form>
           </div>
         </div>

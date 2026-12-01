@@ -1,12 +1,8 @@
-import { Calendar, Smartphone, ShieldCheck, GraduationCap, Lock, UtensilsCrossed, Bell, Sprout, Sparkles } from 'lucide-react';
+import { Calendar, ShieldCheck, GraduationCap, Lock, UtensilsCrossed, Bell, Sprout, Sparkles } from 'lucide-react';
 import { SCHOOL_IMAGES } from '../data/mockData';
 import { getCurrentAcademicYear } from '../utils/formatters';
 
-interface HeroProps {
-  onOpenPortal: () => void;
-}
-
-export default function Hero({ onOpenPortal }: HeroProps) {
+export default function Hero() {
   return (
     <section
       id="hero-section"
@@ -64,16 +60,6 @@ export default function Hero({ onOpenPortal }: HeroProps) {
             >
               <span>Conhecer Nossas Turmas</span>
             </a>
-
-            <button
-              id="hero-cta-portal"
-              type="button"
-              onClick={onOpenPortal}
-              className="w-full sm:w-auto min-h-[48px] inline-flex items-center justify-center gap-2 px-6 py-3.5 sm:py-4 rounded-full bg-[#00a6c0] text-white font-['Nunito_Sans'] font-bold text-sm sm:text-base shadow-md hover:bg-teal-600 active:scale-95 transition-all text-center"
-            >
-              <Smartphone className="w-5 h-5 shrink-0" />
-              <span>Área dos Pais & Diário</span>
-            </button>
           </div>
 
           {/* Trust Badges & Indicators */}

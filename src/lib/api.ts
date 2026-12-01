@@ -94,6 +94,42 @@ export interface DbFinancialRecord {
   factplus_status?: string | null;
   factplus_validated_at?: string | null;
   factplus_message?: string | null;
+  tax_rate?: number | null;
+  tax_exemption_code?: string | null;
+  currency?: string | null;
+  client_address?: string | null;
+  client_city?: string | null;
+  item_code?: string | null;
+  quantity?: number | null;
+  unit_price?: number | null;
+  retention_rate?: number | null;
+  factplus_doc_type?: string | null;
+  factplus_observation?: string | null;
+  created_at: string;
+}
+
+export type ExpenseCategory =
+  | 'Folha Salarial & Tias'
+  | 'Alimentação & Cantina'
+  | 'Material Pedagógico'
+  | 'Renda, Água & Energia'
+  | 'Manutenção & Limpeza'
+  | 'Impostos & Segurança Social'
+  | 'Outros Custos';
+
+export interface DbFinancialExpense {
+  id: string;
+  category: ExpenseCategory;
+  description: string;
+  supplier_name: string;
+  supplier_nif: string | null;
+  reference_code: string;
+  amount: number;
+  payment_method: string;
+  expense_date: string;
+  status: 'Pago' | 'Agendado' | 'Pendente';
+  recorded_by: string;
+  notes: string | null;
   created_at: string;
 }
 
@@ -281,6 +317,31 @@ export interface DbPortalMessage {
   created_at: string;
 }
 
+export interface DbPortalNotification {
+  id: string;
+  user_id: string | null;
+  student_id: string | null;
+  financial_record_id: string | null;
+  event_type: 'invoice_created' | 'invoice_status_changed' | 'invoice_certified' | 'invoice_canceled';
+  title: string;
+  body: string;
+  invoice_number: string | null;
+  invoice_status: string | null;
+  amount: number | null;
+  read: boolean;
+  created_at: string;
+}
+
+export interface AdminVapidStatusResponse {
+  ok?: boolean;
+  storedInDb: boolean;
+  created: boolean;
+  publicKey: string | null;
+  updatedAt: string | null;
+  envConfigured: boolean;
+  schemaMissing?: boolean;
+}
+
 export interface DbRoutineLog {
   id: string;
   student_id: string | null;
@@ -294,6 +355,8 @@ export interface DbRoutineLog {
 export interface AdminOverviewResponse {
   classrooms: DbClassroom[];
   financialRecords: DbFinancialRecord[];
+  expenses?: DbFinancialExpense[];
+  expensesSchemaReady?: boolean;
   staffList: DbStaffMember[];
   announcements: DbAnnouncement[];
   appointments: DbVisitAppointment[];
@@ -497,10 +560,53 @@ export const portalApi = {
       paymentMethod: string;
       dueDate: string;
       status: 'Liquidado' | 'Pendente' | 'Aviso Enviado';
+      docPrefix?: 'FT' | 'FR' | 'PP' | 'FE';
+      electronicMode?: boolean;
+      taxRate?: number;
+      taxExemptionCode?: string;
+      currency?: 'AOA' | 'USD' | 'EUR';
+      exchangeRate?: number;
+      clientAddress?: string;
+      clientCity?: string;
+      clientEmail?: string;
+      itemCode?: string;
+      quantity?: number;
+      unitPrice?: number;
+      retentionRate?: number;
+      factplusDocType?: 'factura' | 'factura-recibo' | 'proforma';
+      observation?: string;
     }
-  ): Promise<{ record: DbFinancialRecord }> {
-    return apiRequest<{ record: DbFinancialRecord }>(
+  ): Promise<{
+    record: DbFinancialRecord;
+    electronicMode?: boolean;
+    factplusValidation?: FactPlusValidationResponse | null;
+  }> {
+    return apiRequest<{
+      record: DbFinancialRecord;
+      electronicMode?: boolean;
+      factplusValidation?: FactPlusValidationResponse | null;
+    }>(
       '/api/admin/financial',
+      { method: 'POST', body: JSON.stringify(payload) },
+      token
+    );
+  },
+
+  createBatchFinancialRecords(
+    token: string,
+    payload: {
+      classroomName?: string;
+      studentIds?: string[];
+      description: string;
+      amount: number;
+      paymentMethod: string;
+      dueDate: string;
+      docPrefix?: 'FT' | 'FR' | 'PP' | 'FE';
+      electronicMode?: boolean;
+    }
+  ): Promise<{ createdCount: number; skippedCount: number; records: DbFinancialRecord[] }> {
+    return apiRequest<{ createdCount: number; skippedCount: number; records: DbFinancialRecord[] }>(
+      '/api/admin/financial/batch',
       { method: 'POST', body: JSON.stringify(payload) },
       token
     );
@@ -518,6 +624,47 @@ export const portalApi = {
     );
   },
 
+  createExpense(
+    token: string,
+    payload: {
+      category: ExpenseCategory;
+      description: string;
+      supplierName: string;
+      supplierNif?: string;
+      amount: number;
+      paymentMethod: string;
+      expenseDate: string;
+      status: 'Pago' | 'Agendado' | 'Pendente';
+      notes?: string;
+    }
+  ): Promise<{ expense: DbFinancialExpense }> {
+    return apiRequest<{ expense: DbFinancialExpense }>(
+      '/api/admin/expenses',
+      { method: 'POST', body: JSON.stringify(payload) },
+      token
+    );
+  },
+
+  updateExpenseStatus(
+    token: string,
+    id: string,
+    status: 'Pago' | 'Agendado' | 'Pendente'
+  ): Promise<{ expense: DbFinancialExpense }> {
+    return apiRequest<{ expense: DbFinancialExpense }>(
+      `/api/admin/expenses/${encodeURIComponent(id)}/status`,
+      { method: 'PATCH', body: JSON.stringify({ status }) },
+      token
+    );
+  },
+
+  deleteExpense(token: string, id: string): Promise<{ ok: boolean }> {
+    return apiRequest<{ ok: boolean }>(
+      `/api/admin/expenses/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+      token
+    );
+  },
+
   getFactPlusStatus(token: string): Promise<FactPlusStatusResponse> {
     return apiRequest<FactPlusStatusResponse>('/api/admin/factplus/status', {}, token);
   },
@@ -530,6 +677,18 @@ export const portalApi = {
     return apiRequest<FactPlusValidationResponse>(
       `/api/admin/financial/${encodeURIComponent(id)}/validate-factplus`,
       { method: 'POST', body: JSON.stringify(payload ?? {}) },
+      token
+    );
+  },
+
+  cancelInvoiceFactPlus(
+    token: string,
+    id: string,
+    reason?: string
+  ): Promise<{ ok: boolean; message: string; record: DbFinancialRecord }> {
+    return apiRequest<{ ok: boolean; message: string; record: DbFinancialRecord }>(
+      `/api/admin/financial/${encodeURIComponent(id)}/cancel-factplus`,
+      { method: 'POST', body: JSON.stringify({ reason }) },
       token
     );
   },
@@ -611,6 +770,18 @@ export const portalApi = {
     return apiRequest<{ authorization: DbPickupAuthorization }>(
       `/api/admin/authorizations/${encodeURIComponent(id)}`,
       { method: 'PATCH', body: JSON.stringify({ status }) },
+      token
+    );
+  },
+
+  getAdminVapidStatus(token: string): Promise<AdminVapidStatusResponse> {
+    return apiRequest<AdminVapidStatusResponse>('/api/admin/push/vapid-status', {}, token);
+  },
+
+  generateAdminVapidKeys(token: string, rotate = false): Promise<AdminVapidStatusResponse> {
+    return apiRequest<AdminVapidStatusResponse>(
+      '/api/admin/push/generate-vapid',
+      { method: 'POST', body: JSON.stringify({ rotate }) },
       token
     );
   },
@@ -759,6 +930,50 @@ export const portalApi = {
     return apiRequest<{ record: DbFinancialRecord }>(
       `/api/guardian/payments/${encodeURIComponent(id)}/pay`,
       { method: 'POST', body: JSON.stringify({ method }) },
+      token
+    );
+  },
+
+  getVapidPublicKey(token: string): Promise<{ publicKey: string }> {
+    return apiRequest<{ publicKey: string }>('/api/guardian/push/vapid-public-key', {}, token);
+  },
+
+  subscribePush(token: string, subscription: PushSubscriptionJSON): Promise<{ ok: boolean; schemaWarning?: boolean }> {
+    return apiRequest<{ ok: boolean; schemaWarning?: boolean }>(
+      '/api/guardian/push/subscribe',
+      { method: 'POST', body: JSON.stringify({ subscription }) },
+      token
+    );
+  },
+
+  unsubscribePush(token: string, endpoint: string): Promise<{ ok: boolean }> {
+    return apiRequest<{ ok: boolean }>(
+      '/api/guardian/push/subscribe',
+      { method: 'DELETE', body: JSON.stringify({ endpoint }) },
+      token
+    );
+  },
+
+  getGuardianNotifications(token: string): Promise<{ notifications: DbPortalNotification[]; unreadCount: number }> {
+    return apiRequest<{ notifications: DbPortalNotification[]; unreadCount: number }>(
+      '/api/guardian/notifications',
+      {},
+      token
+    );
+  },
+
+  markNotificationRead(token: string, id: string): Promise<{ ok: boolean }> {
+    return apiRequest<{ ok: boolean }>(
+      `/api/guardian/notifications/${encodeURIComponent(id)}/read`,
+      { method: 'POST' },
+      token
+    );
+  },
+
+  markAllNotificationsRead(token: string): Promise<{ ok: boolean }> {
+    return apiRequest<{ ok: boolean }>(
+      '/api/guardian/notifications/read-all',
+      { method: 'POST' },
       token
     );
   }

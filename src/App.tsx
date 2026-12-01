@@ -16,7 +16,7 @@ import RealPhotosGallery from './components/RealPhotosGallery';
 
 import { SCHOOL_CONTACT } from './data/mockData';
 import { AgeGroup, UserRole } from './types';
-import { MessageCircle, Smartphone, ArrowUp } from 'lucide-react';
+import { MessageCircle, ArrowUp } from 'lucide-react';
 
 export default function App() {
   const [isPortalOpen, setIsPortalOpen] = useState(() => {
@@ -84,7 +84,7 @@ export default function App() {
 
       <main className="flex-1">
         {/* 3. Hero Section */}
-        <Hero onOpenPortal={() => setIsPortalOpen(true)} />
+        <Hero />
 
         {/* 4. Sobre Nós & Essência Pedagógica */}
         <AboutSection />
@@ -138,16 +138,6 @@ export default function App() {
             <ArrowUp className="w-5 h-5" />
           </button>
         )}
-
-        <button
-          type="button"
-          onClick={() => handleOpenPortalWithRole()}
-          aria-label="Aceder ao Portal"
-          className="min-h-[44px] min-w-[44px] px-3 sm:px-4 py-2.5 rounded-full bg-[#ed145b] text-white text-xs sm:text-sm font-bold shadow-lg hover:bg-pink-600 hover:scale-105 active:scale-95 transition-all flex items-center justify-center gap-2"
-        >
-          <Smartphone className="w-4 h-4 shrink-0" />
-          <span className="hidden sm:inline">Aceder Portal</span>
-        </button>
 
         <a
           href={`https://wa.me/${SCHOOL_CONTACT.phoneClean}?text=Olá!%20Gostaria%20de%20tirar%20dúvidas%20sobre%20as%20matrículas%20do%20Jardim%20Escola%20da%20Mayelin.`}

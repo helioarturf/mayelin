@@ -2,7 +2,7 @@
 import express from "express";
 
 // server/routes.ts
-import crypto2 from "node:crypto";
+import crypto3 from "node:crypto";
 import { Router } from "express";
 
 // server/supabase.ts
@@ -296,6 +296,12 @@ function requireRole(allowedRoles) {
 
 // server/factplus.ts
 var DEFAULT_FACTPLUS_API_URL = "https://api.factplus.co.ao";
+var AGT_EXEMPTION_REASONS = {
+  M10: "Isento nos termos da al\xEDnea a) do n.\xBA 1 do art.\xBA 12.\xBA do CIVA (Ensino)",
+  M11: "Isento nos termos da al\xEDnea b) do n.\xBA 1 do art.\xBA 12.\xBA do CIVA (Assist\xEAncia)",
+  M02: "Transmiss\xE3o de bens e servi\xE7os n\xE3o sujeita",
+  M00: "Regime Simplificado / N\xE3o Sujei\xE7\xE3o IVA"
+};
 function isPrivateOrLoopbackHost(hostname) {
   const host = hostname.trim().toLowerCase();
   if (!host) return true;
@@ -370,11 +376,26 @@ function runLocalFiscalValidation(record) {
   const cleanNif = String(record.nif || "").replace(/\s+/g, "");
   const nifValid = /^(999999999|\d{9,10})$/.test(cleanNif);
   const numericAmount = Number(record.amount);
-  const amountValid = Number.isFinite(numericAmount) && numericAmount > 0;
+  const quantity = Number.isFinite(Number(record.quantity)) && Number(record.quantity) > 0 ? Number(record.quantity) : 1;
+  const taxRate = Number.isFinite(Number(record.tax_rate)) && [0, 5, 7, 14].includes(Number(record.tax_rate)) ? Number(record.tax_rate) : 0;
+  const rawExemption = String(record.tax_exemption_code || "M10").trim().toUpperCase();
+  const exemptionCode = taxRate === 0 ? AGT_EXEMPTION_REASONS[rawExemption] ? rawExemption : "M10" : "";
+  const rawCurrency = String(record.currency || "AOA").trim().toUpperCase();
+  const currency = rawCurrency === "USD" || rawCurrency === "EUR" ? rawCurrency : "AOA";
+  const exchangeRate = currency === "AOA" ? 0 : Number.isFinite(Number(record.exchange_rate)) && Number(record.exchange_rate) > 0 ? Number(record.exchange_rate) : 0;
+  const rawUnitPrice = Number.isFinite(Number(record.unit_price)) && Number(record.unit_price) > 0 ? Number(record.unit_price) : Number.isFinite(numericAmount) && numericAmount > 0 ? Number((numericAmount / (quantity * (1 + taxRate / 100))).toFixed(2)) : 0;
+  const retentionRate = Number.isFinite(Number(record.retention_rate)) && Number(record.retention_rate) > 0 ? Number(record.retention_rate) : 0;
+  const clientCity = (record.client_city || "Luanda").trim() || "Luanda";
+  const clientAddress = (record.client_address || "Luanda, Angola").trim() || "Luanda, Angola";
+  const itemCode = (record.item_code || record.invoice_number || "PROP-EDU").trim();
+  const observation = (record.factplus_observation || "").trim() || `Crian\xE7a: ${record.student_name} (${record.class_group}) \u2022 M\xE9todo: ${record.payment_method}`;
+  const amountValid = Number.isFinite(numericAmount) && numericAmount > 0 && rawUnitPrice > 0;
   const guardianValid = Boolean(record.guardian_name && record.guardian_name.trim().length >= 2);
+  const addressValid = clientAddress.length >= 3 && clientCity.length >= 2;
   const descriptionValid = Boolean(record.description && record.description.trim().length >= 3);
   const invoiceNumValid = Boolean(record.invoice_number && record.invoice_number.trim().length >= 3);
   const datesValid = /^\d{4}-\d{2}-\d{2}$/.test(issueDate) && /^\d{4}-\d{2}-\d{2}$/.test(dueDate);
+  const taxValid = taxRate > 0 || Boolean(AGT_EXEMPTION_REASONS[exemptionCode]);
   const checks = [
     {
       key: "nif",
@@ -383,28 +404,28 @@ function runLocalFiscalValidation(record) {
       detail: nifValid ? cleanNif === "999999999" ? "999999999 (Consumidor Final)" : `NIF v\xE1lido: ${cleanNif}` : `NIF "${cleanNif || "vazio"}" deve conter 9 a 10 d\xEDgitos ou 999999999.`
     },
     {
-      key: "amount",
-      label: "Montante em Kwanza (AOA)",
-      passed: amountValid,
-      detail: amountValid ? `AOA ${numericAmount.toLocaleString("pt-PT", { minimumFractionDigits: 2 })}` : "O montante da fatura deve ser superior a zero."
-    },
-    {
       key: "client",
-      label: "Titular / Encarregado",
-      passed: guardianValid,
-      detail: guardianValid ? record.guardian_name.trim() : "Nome do encarregado obrigat\xF3rio."
+      label: "Titular & Morada Fiscal (AGT)",
+      passed: guardianValid && addressValid,
+      detail: guardianValid ? `${record.guardian_name.trim()} \u2022 ${clientAddress}, ${clientCity}` : "Nome e morada do adquirente obrigat\xF3rios."
     },
     {
-      key: "description",
-      label: "Descri\xE7\xE3o do Servi\xE7o Educativo",
-      passed: descriptionValid,
-      detail: descriptionValid ? `${record.description.trim()} (Isen\xE7\xE3o IVA M10)` : "Descri\xE7\xE3o do item obrigat\xF3ria."
+      key: "amount",
+      label: `Montante & Moeda (${currency})`,
+      passed: amountValid,
+      detail: amountValid ? `${currency} ${numericAmount.toLocaleString("pt-PT", { minimumFractionDigits: 2 })} (${quantity} \xD7 ${rawUnitPrice.toLocaleString("pt-PT", { minimumFractionDigits: 2 })})` : "O montante da fatura deve ser superior a zero."
+    },
+    {
+      key: "tax",
+      label: "Regime de IVA & Isen\xE7\xE3o AGT",
+      passed: descriptionValid && taxValid,
+      detail: taxRate === 0 ? `${record.description.trim()} \u2022 IVA 0% (${exemptionCode})` : `${record.description.trim()} \u2022 IVA ${taxRate}%${retentionRate > 0 ? ` \u2022 Reten\xE7\xE3o ${retentionRate}%` : ""}`
     },
     {
       key: "dates",
-      label: "Datas de Emiss\xE3o & Vencimento",
+      label: "S\xE9rie, Emiss\xE3o & Vencimento",
       passed: datesValid && invoiceNumValid,
-      detail: `Emiss\xE3o ${issueDate} \u2022 Vencimento ${dueDate}`
+      detail: `${record.invoice_number} \u2022 Emiss\xE3o ${issueDate} \u2022 Vencimento ${dueDate}`
     }
   ];
   return {
@@ -412,7 +433,18 @@ function runLocalFiscalValidation(record) {
     checks,
     normalizedIssueDate: issueDate,
     normalizedDueDate: dueDate,
-    cleanNif: nifValid ? cleanNif : "999999999"
+    cleanNif: nifValid ? cleanNif : "999999999",
+    taxRate,
+    exemptionCode,
+    currency,
+    exchangeRate,
+    quantity,
+    unitPrice: rawUnitPrice,
+    retentionRate,
+    clientCity,
+    clientAddress,
+    itemCode,
+    observation
   };
 }
 async function callFactPlusEndpoint(payload) {
@@ -471,6 +503,16 @@ function extractFactPlusReference(data) {
   return null;
 }
 async function createFactPlusDocument(record, validation, docType = "factura") {
+  const clientPayload = {
+    name: record.guardian_name.trim(),
+    nif: validation.cleanNif,
+    city: validation.clientCity,
+    address: validation.clientAddress,
+    country: "Angola"
+  };
+  if (record.client_email && record.client_email.trim()) {
+    clientPayload.email = record.client_email.trim();
+  }
   const payload = {
     apicall: "CREATE",
     document: {
@@ -478,28 +520,22 @@ async function createFactPlusDocument(record, validation, docType = "factura") {
       date: validation.normalizedIssueDate,
       duedate: validation.normalizedDueDate,
       vref: record.invoice_number,
-      currency: "AOA",
-      exchange_rate: "0",
-      observation: `Crian\xE7a: ${record.student_name} (${record.class_group}) \u2022 M\xE9todo: ${record.payment_method}`,
-      retention: "0"
+      currency: validation.currency,
+      exchange_rate: String(validation.exchangeRate),
+      observation: validation.observation,
+      retention: String(validation.retentionRate)
     },
-    client: {
-      name: record.guardian_name.trim(),
-      nif: validation.cleanNif,
-      city: "Luanda",
-      address: "Luanda, Angola",
-      country: "Angola"
-    },
+    client: clientPayload,
     items: [
       {
-        itemcode: record.invoice_number,
+        itemcode: validation.itemCode,
         description: `${record.description || "Mensalidade Escolar"} - ${record.student_name}`,
-        price: String(Number(record.amount)),
-        quantity: "1",
-        tax: "0",
+        price: String(validation.unitPrice),
+        quantity: String(validation.quantity),
+        tax: String(validation.taxRate),
         discount: "0",
-        exemption_code: "M10",
-        retention: "0"
+        exemption_code: validation.taxRate === 0 ? validation.exemptionCode : "",
+        retention: String(validation.retentionRate)
       }
     ]
   };
@@ -558,6 +594,312 @@ async function alterFactPlusDocument(reference, docType, status, reason) {
     message: raw.message || "Estado atualizado na FactPlus.",
     raw
   };
+}
+
+// server/notifications.ts
+import crypto2 from "node:crypto";
+import * as webpushModule from "web-push";
+var webpush = webpushModule.default ?? webpushModule;
+var cachedVapidKeys = null;
+var sseSubscribers = /* @__PURE__ */ new Map();
+function writeSseEvent(res, eventName, data, id) {
+  try {
+    if (res.writableEnded || res.destroyed) return;
+    if (id) {
+      res.write(`id: ${id}
+`);
+    }
+    res.write(`event: ${eventName}
+`);
+    res.write(`data: ${JSON.stringify(data)}
+
+`);
+  } catch {
+  }
+}
+function subscribeNotificationStream(userId, res) {
+  let set = sseSubscribers.get(userId);
+  if (!set) {
+    set = /* @__PURE__ */ new Set();
+    sseSubscribers.set(userId, set);
+  }
+  set.add(res);
+  const heartbeat = setInterval(() => {
+    try {
+      if (res.writableEnded || res.destroyed) {
+        clearInterval(heartbeat);
+        return;
+      }
+      res.write(": ping\n\n");
+    } catch {
+      clearInterval(heartbeat);
+    }
+  }, 2e4);
+  return () => {
+    clearInterval(heartbeat);
+    const currentSet = sseSubscribers.get(userId);
+    if (currentSet) {
+      currentSet.delete(res);
+      if (currentSet.size === 0) {
+        sseSubscribers.delete(userId);
+      }
+    }
+  };
+}
+function broadcastSseToUser(userId, notification) {
+  const targets = sseSubscribers.get(userId);
+  if (!targets || targets.size === 0) return;
+  for (const res of Array.from(targets)) {
+    if (res.writableEnded || res.destroyed) {
+      targets.delete(res);
+      continue;
+    }
+    writeSseEvent(res, "invoice_notification", notification, notification.id);
+  }
+}
+async function getVapidKeys(supabase) {
+  const envPublic = process.env.VAPID_PUBLIC_KEY?.trim();
+  const envPrivate = process.env.VAPID_PRIVATE_KEY?.trim();
+  const subject = process.env.VAPID_SUBJECT?.trim() || "mailto:secretaria@mayelin.ao";
+  if (envPublic && envPrivate) {
+    cachedVapidKeys = { publicKey: envPublic, privateKey: envPrivate, subject };
+    webpush.setVapidDetails(subject, envPublic, envPrivate);
+    return cachedVapidKeys;
+  }
+  if (cachedVapidKeys) {
+    webpush.setVapidDetails(cachedVapidKeys.subject, cachedVapidKeys.publicKey, cachedVapidKeys.privateKey);
+    return cachedVapidKeys;
+  }
+  if (supabase) {
+    try {
+      const { data: cfg, error } = await supabase.from("portal_config").select("value").eq("key", "web_push_vapid").maybeSingle();
+      const stored = cfg?.value;
+      if (!error && stored?.publicKey && stored?.privateKey) {
+        cachedVapidKeys = {
+          publicKey: stored.publicKey,
+          privateKey: stored.privateKey,
+          subject
+        };
+        webpush.setVapidDetails(subject, cachedVapidKeys.publicKey, cachedVapidKeys.privateKey);
+        return cachedVapidKeys;
+      }
+    } catch {
+    }
+  }
+  const generated = webpush.generateVAPIDKeys();
+  cachedVapidKeys = {
+    publicKey: generated.publicKey,
+    privateKey: generated.privateKey,
+    subject
+  };
+  if (supabase) {
+    try {
+      await supabase.from("portal_config").upsert(
+        {
+          key: "web_push_vapid",
+          value: {
+            publicKey: generated.publicKey,
+            privateKey: generated.privateKey
+          },
+          updated_at: (/* @__PURE__ */ new Date()).toISOString()
+        },
+        { onConflict: "key" }
+      );
+    } catch {
+    }
+  }
+  webpush.setVapidDetails(subject, cachedVapidKeys.publicKey, cachedVapidKeys.privateKey);
+  return cachedVapidKeys;
+}
+async function ensureVapidKeysInDb(supabase, options = {}) {
+  const rotate = Boolean(options.rotate);
+  const envPublic = process.env.VAPID_PUBLIC_KEY?.trim();
+  const envPrivate = process.env.VAPID_PRIVATE_KEY?.trim();
+  const envConfigured = Boolean(envPublic && envPrivate);
+  const subject = process.env.VAPID_SUBJECT?.trim() || "mailto:secretaria@mayelin.ao";
+  if (!rotate) {
+    const { data: existing, error: fetchError } = await supabase.from("portal_config").select("value, updated_at").eq("key", "web_push_vapid").maybeSingle();
+    if (fetchError) {
+      const code = fetchError.code;
+      if (code === "42P01" || code === "PGRST205") {
+        return {
+          storedInDb: false,
+          created: false,
+          publicKey: envConfigured ? envPublic : null,
+          updatedAt: null,
+          envConfigured,
+          schemaMissing: true
+        };
+      }
+      throw fetchError;
+    }
+    const stored = existing?.value;
+    if (stored?.publicKey && stored?.privateKey) {
+      if (!envConfigured) {
+        cachedVapidKeys = {
+          publicKey: stored.publicKey,
+          privateKey: stored.privateKey,
+          subject
+        };
+        webpush.setVapidDetails(subject, stored.publicKey, stored.privateKey);
+      }
+      return {
+        storedInDb: true,
+        created: false,
+        publicKey: stored.publicKey,
+        updatedAt: existing?.updated_at ?? null,
+        envConfigured
+      };
+    }
+  }
+  const generated = webpush.generateVAPIDKeys();
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const { data: saved, error: upsertError } = await supabase.from("portal_config").upsert(
+    {
+      key: "web_push_vapid",
+      value: {
+        publicKey: generated.publicKey,
+        privateKey: generated.privateKey
+      },
+      updated_at: nowIso
+    },
+    { onConflict: "key" }
+  ).select("updated_at").single();
+  if (upsertError) {
+    throw upsertError;
+  }
+  if (!envConfigured) {
+    cachedVapidKeys = {
+      publicKey: generated.publicKey,
+      privateKey: generated.privateKey,
+      subject
+    };
+    webpush.setVapidDetails(subject, generated.publicKey, generated.privateKey);
+  }
+  return {
+    storedInDb: true,
+    created: true,
+    publicKey: generated.publicKey,
+    updatedAt: saved?.updated_at ?? nowIso,
+    envConfigured
+  };
+}
+async function resolveTargetGuardianUserIds(supabase, record) {
+  const userIds = /* @__PURE__ */ new Set();
+  if (record.guardian_user_id && typeof record.guardian_user_id === "string") {
+    userIds.add(record.guardian_user_id);
+  }
+  if (userIds.size === 0 && record.student_id) {
+    try {
+      const { data: student } = await supabase.from("students").select("guardian_user_id").eq("id", record.student_id).maybeSingle();
+      if (student?.guardian_user_id) {
+        userIds.add(student.guardian_user_id);
+      }
+    } catch {
+    }
+  }
+  if (userIds.size === 0 && record.student_name) {
+    try {
+      const { data: students } = await supabase.from("students").select("guardian_user_id").ilike("name", record.student_name.trim()).limit(5);
+      for (const st of students ?? []) {
+        if (st.guardian_user_id) userIds.add(st.guardian_user_id);
+      }
+    } catch {
+    }
+  }
+  if (userIds.size === 0 && record.nif && record.nif.trim() !== "999999999") {
+    try {
+      const { data: users } = await supabase.from("portal_users").select("id").eq("nif", record.nif.trim()).eq("role", "pais").limit(5);
+      for (const u of users ?? []) {
+        if (u.id) userIds.add(u.id);
+      }
+    } catch {
+    }
+  }
+  return Array.from(userIds);
+}
+async function dispatchGuardianInvoiceNotification(params) {
+  const { supabase, record, eventType, title, body } = params;
+  try {
+    const targetUserIds = await resolveTargetGuardianUserIds(supabase, record);
+    if (targetUserIds.length === 0) return;
+    const invoiceStatusLabel = record.factplus_status?.toLowerCase().includes("anulada") ? record.factplus_status : record.status || "Pendente";
+    for (const userId of targetUserIds) {
+      let savedNotification = {
+        id: crypto2.randomUUID(),
+        user_id: userId,
+        student_id: record.student_id || null,
+        financial_record_id: record.id,
+        event_type: eventType,
+        title,
+        body,
+        invoice_number: record.invoice_number || null,
+        invoice_status: invoiceStatusLabel || null,
+        amount: Number.isFinite(Number(record.amount)) ? Number(record.amount) : null,
+        read: false,
+        created_at: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      try {
+        const { data: inserted, error: insertErr } = await supabase.from("portal_notifications").insert({
+          user_id: userId,
+          student_id: record.student_id || null,
+          financial_record_id: record.id,
+          event_type: eventType,
+          title,
+          body,
+          invoice_number: record.invoice_number || null,
+          invoice_status: invoiceStatusLabel || null,
+          amount: Number.isFinite(Number(record.amount)) ? Number(record.amount) : null,
+          read: false
+        }).select("*").single();
+        if (!insertErr && inserted) {
+          savedNotification = inserted;
+        }
+      } catch {
+      }
+      broadcastSseToUser(userId, savedNotification);
+      try {
+        const { data: subscriptions, error: subErr } = await supabase.from("push_subscriptions").select("id, endpoint, p256dh, auth").eq("user_id", userId);
+        if (!subErr && subscriptions && subscriptions.length > 0) {
+          await getVapidKeys(supabase);
+          const pushPayload = JSON.stringify({
+            id: savedNotification.id,
+            title,
+            body,
+            tag: savedNotification.id,
+            url: "/",
+            financialRecordId: record.id,
+            invoiceNumber: record.invoice_number || null,
+            eventType
+          });
+          await Promise.allSettled(
+            subscriptions.map(async (sub) => {
+              try {
+                await webpush.sendNotification(
+                  {
+                    endpoint: sub.endpoint,
+                    keys: {
+                      p256dh: sub.p256dh,
+                      auth: sub.auth
+                    }
+                  },
+                  pushPayload
+                );
+              } catch (pushErr) {
+                const statusCode = pushErr?.statusCode;
+                if (statusCode === 404 || statusCode === 410) {
+                  await supabase.from("push_subscriptions").delete().eq("id", sub.id);
+                }
+              }
+            })
+          );
+        }
+      } catch {
+      }
+    }
+  } catch (err) {
+    console.error("Notification dispatch error:", err);
+  }
 }
 
 // server/routes.ts
@@ -666,6 +1008,8 @@ function createApiRouter() {
         }
         throw error;
       }
+      ensureVapidKeysInDb(supabase).catch(() => {
+      });
       res.json({
         supabaseConfigured: true,
         schemaReady: true,
@@ -832,21 +1176,35 @@ function createApiRouter() {
   router.get("/admin/overview", requireAuth, requireRole(["admin"]), async (_req, res) => {
     try {
       const supabase = getSupabaseClient();
-      const [classesRes, financeRes, staffRes, announcementsRes, appointmentsRes, studentsRes, pickupsRes] = await Promise.all([
+      const [classesRes, financeRes, staffRes, announcementsRes, appointmentsRes, studentsRes, pickupsRes, expensesRes] = await Promise.all([
         supabase.from("classrooms").select("*").order("created_at", { ascending: true }),
         supabase.from("financial_records").select("*").order("created_at", { ascending: false }),
         supabase.from("portal_users").select("id, name, email, role, title, avatar_letter, nif, phone, access_level, department, two_factor_enabled, status, last_access, created_at").order("created_at", { ascending: false }),
         supabase.from("announcements").select("*").order("created_at", { ascending: false }),
         supabase.from("visit_appointments").select("*").order("created_at", { ascending: false }),
         supabase.from("students").select("*").order("student_number", { ascending: true }),
-        supabase.from("pickup_authorizations").select("*").order("created_at", { ascending: false })
+        supabase.from("pickup_authorizations").select("*").order("created_at", { ascending: false }),
+        supabase.from("financial_expenses").select("*").order("created_at", { ascending: false })
       ]);
       for (const r of [classesRes, financeRes, staffRes, announcementsRes, appointmentsRes, studentsRes, pickupsRes]) {
         if (r.error) throw r.error;
       }
+      let expensesData = expensesRes.data ?? [];
+      let expensesSchemaReady = true;
+      if (expensesRes.error) {
+        const code = expensesRes.error.code;
+        if (code === "42P01" || code === "PGRST205") {
+          expensesData = [];
+          expensesSchemaReady = false;
+        } else {
+          throw expensesRes.error;
+        }
+      }
       res.json({
         classrooms: classesRes.data ?? [],
         financialRecords: financeRes.data ?? [],
+        expenses: expensesData,
+        expensesSchemaReady,
         staffList: staffRes.data ?? [],
         announcements: (announcementsRes.data ?? []).map((a) => stripAnnouncementAttachmentData(a)),
         appointments: appointmentsRes.data ?? [],
@@ -981,39 +1339,348 @@ function createApiRouter() {
       sendDbError(res, error, "Erro ao matricular crian\xE7a.");
     }
   });
+  const formatDatePtDisplay = (raw) => {
+    const trimmed = typeof raw === "string" ? raw.trim() : "";
+    if (!trimmed) return (/* @__PURE__ */ new Date()).toLocaleDateString("pt-PT");
+    const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (isoMatch) {
+      return `${isoMatch[3]}/${isoMatch[2]}/${isoMatch[1]}`;
+    }
+    return trimmed;
+  };
+  const syncStudentFinancialStatus = async (supabase, studentId) => {
+    if (!studentId) return;
+    const { data: openInvoices } = await supabase.from("financial_records").select("id").eq("student_id", studentId).neq("status", "Liquidado").limit(1);
+    const nextStatus = openInvoices && openInvoices.length > 0 ? "Pendente" : "Regularizada";
+    await supabase.from("students").update({ financial_status: nextStatus }).eq("id", studentId);
+  };
+  const getNextInvoiceSequenceStart = async (supabase, prefix, year) => {
+    const pattern = `${prefix}-${year}/%`;
+    const { data: existing } = await supabase.from("financial_records").select("invoice_number").ilike("invoice_number", pattern);
+    let maxSeq = 0;
+    for (const row of existing ?? []) {
+      const inv = String(row.invoice_number || "");
+      const match = inv.match(/\/(\d+)$/);
+      if (match) {
+        const parsed = Number.parseInt(match[1], 10);
+        if (Number.isFinite(parsed) && parsed > maxSeq) {
+          maxSeq = parsed;
+        }
+      }
+    }
+    return maxSeq + 1;
+  };
   router.post("/admin/financial", requireAuth, requireRole(["admin"]), async (req, res) => {
-    const { studentId, studentName, guardianName, nif, classGroup, description, amount, paymentMethod, dueDate, status } = req.body ?? {};
-    const numericAmount = Number(amount);
-    if (typeof studentName !== "string" || !studentName.trim() || typeof guardianName !== "string" || !guardianName.trim() || !Number.isFinite(numericAmount) || numericAmount <= 0) {
+    const {
+      studentId,
+      studentName,
+      guardianName,
+      nif,
+      classGroup,
+      description,
+      amount,
+      paymentMethod,
+      dueDate,
+      status,
+      docPrefix,
+      electronicMode,
+      taxRate,
+      taxExemptionCode,
+      currency,
+      exchangeRate,
+      clientAddress,
+      clientCity,
+      clientEmail,
+      itemCode,
+      quantity,
+      unitPrice,
+      retentionRate,
+      factplusDocType,
+      observation
+    } = req.body ?? {};
+    const safeQty = quantity !== void 0 && Number.isFinite(Number(quantity)) && Number(quantity) > 0 ? Number(quantity) : 1;
+    const safeTaxRate = taxRate !== void 0 && [0, 5, 7, 14].includes(Number(taxRate)) ? Number(taxRate) : 0;
+    const safeRetentionRate = retentionRate !== void 0 && [0, 6.5].includes(Number(retentionRate)) ? Number(retentionRate) : 0;
+    const safeCurrency = currency === "USD" || currency === "EUR" ? currency : "AOA";
+    const safeExchangeRate = safeCurrency === "AOA" || !Number.isFinite(Number(exchangeRate)) || Number(exchangeRate) < 0 ? 0 : Number(exchangeRate);
+    const safeExemptionCode = safeTaxRate === 0 ? ["M10", "M11", "M02", "M00"].includes(String(taxExemptionCode || "").toUpperCase()) ? String(taxExemptionCode).toUpperCase() : "M10" : null;
+    const rawUnitPrice = Number(unitPrice);
+    const rawAmount = Number(amount);
+    const computedAmount = Number.isFinite(rawUnitPrice) && rawUnitPrice > 0 ? Math.round(rawUnitPrice * safeQty * (1 + safeTaxRate / 100) * 100) / 100 : rawAmount;
+    const resolvedUnitPrice = Number.isFinite(rawUnitPrice) && rawUnitPrice > 0 ? rawUnitPrice : Number.isFinite(computedAmount) && computedAmount > 0 ? Number((computedAmount / (safeQty * (1 + safeTaxRate / 100))).toFixed(2)) : 0;
+    if (typeof studentName !== "string" || !studentName.trim() || typeof guardianName !== "string" || !guardianName.trim() || !Number.isFinite(computedAmount) || computedAmount <= 0) {
       res.status(400).json({ error: "Dados da fatura inv\xE1lidos." });
       return;
     }
+    const cleanNif = typeof nif === "string" && nif.trim() ? nif.replace(/\s+/g, "") : "999999999";
+    if (!/^(999999999|\d{9,10})$/.test(cleanNif)) {
+      res.status(400).json({ error: "NIF inv\xE1lido. Utilize 9 ou 10 d\xEDgitos (ou 999999999 para consumidor final)." });
+      return;
+    }
+    const cleanClientAddress = typeof clientAddress === "string" && clientAddress.trim() ? clientAddress.trim() : "Luanda, Angola";
+    const cleanClientCity = typeof clientCity === "string" && clientCity.trim() ? clientCity.trim() : "Luanda";
+    const cleanClientEmail = typeof clientEmail === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clientEmail.trim()) ? clientEmail.trim() : null;
+    const cleanItemCode = typeof itemCode === "string" && itemCode.trim() ? itemCode.trim().slice(0, 40) : "PROP-EDU";
+    const cleanObservation = typeof observation === "string" && observation.trim() ? observation.trim().slice(0, 300) : null;
+    const isElectronic = Boolean(electronicMode) || docPrefix === "FE";
+    const safePrefix = isElectronic ? "FE" : docPrefix === "FR" || docPrefix === "PP" ? docPrefix : "FT";
+    const resolvedStatus = ["Liquidado", "Pendente", "Aviso Enviado"].includes(status) ? status : safePrefix === "FR" ? "Liquidado" : "Pendente";
+    const resolvedFpDocType = factplusDocType === "factura-recibo" || factplusDocType === "proforma" || factplusDocType === "factura" ? factplusDocType : resolvedStatus === "Liquidado" ? "factura-recibo" : safePrefix === "PP" ? "proforma" : "factura";
     try {
       const supabase = getSupabaseClient();
       let guardianUserId = null;
-      if (typeof studentId === "string" && studentId.trim()) {
-        const { data: st } = await supabase.from("students").select("guardian_user_id").eq("id", studentId).maybeSingle();
+      const cleanStudentId = typeof studentId === "string" && studentId.trim() ? studentId.trim() : null;
+      if (cleanStudentId) {
+        const { data: st } = await supabase.from("students").select("guardian_user_id").eq("id", cleanStudentId).maybeSingle();
         guardianUserId = st?.guardian_user_id ?? null;
       }
-      const invoiceNumber = `FT-${(/* @__PURE__ */ new Date()).getFullYear()}/${String(Math.floor(1e3 + Math.random() * 9e3))}`;
+      const year = (/* @__PURE__ */ new Date()).getFullYear();
+      const nextSeq = await getNextInvoiceSequenceStart(supabase, safePrefix, year);
+      const invoiceNumber = `${safePrefix}-${year}/${String(nextSeq).padStart(4, "0")}`;
       const { data, error } = await supabase.from("financial_records").insert({
-        student_id: typeof studentId === "string" && studentId.trim() ? studentId : null,
+        student_id: cleanStudentId,
         guardian_user_id: guardianUserId,
         student_name: studentName.trim(),
         guardian_name: guardianName.trim(),
-        nif: typeof nif === "string" && nif.trim() ? nif.trim() : "999999999",
+        nif: cleanNif,
         class_group: typeof classGroup === "string" && classGroup.trim() ? classGroup.trim() : "Creche Mayelin",
         description: typeof description === "string" && description.trim() ? description.trim() : "Mensalidade Escolar",
-        amount: numericAmount,
+        amount: computedAmount,
         payment_method: typeof paymentMethod === "string" && paymentMethod.trim() ? paymentMethod.trim() : "Multicaixa Express (MCX)",
-        status: ["Liquidado", "Pendente", "Aviso Enviado"].includes(status) ? status : "Pendente",
+        status: resolvedStatus,
         invoice_number: invoiceNumber,
-        due_date: typeof dueDate === "string" && dueDate.trim() ? dueDate.trim() : (/* @__PURE__ */ new Date()).toLocaleDateString("pt-PT")
+        due_date: formatDatePtDisplay(dueDate),
+        paid_date: resolvedStatus === "Liquidado" ? (/* @__PURE__ */ new Date()).toLocaleDateString("pt-PT") : null
       }).select("*").single();
       if (error) throw error;
-      res.status(201).json({ record: data });
+      await syncStudentFinancialStatus(supabase, cleanStudentId);
+      const agtFieldsUpdate = {
+        tax_rate: safeTaxRate,
+        tax_exemption_code: safeExemptionCode,
+        currency: safeCurrency,
+        client_address: cleanClientAddress,
+        client_city: cleanClientCity,
+        item_code: cleanItemCode,
+        quantity: safeQty,
+        unit_price: resolvedUnitPrice,
+        retention_rate: safeRetentionRate,
+        factplus_doc_type: resolvedFpDocType,
+        factplus_observation: cleanObservation
+      };
+      const { data: agtUpdated, error: agtErr } = await supabase.from("financial_records").update(agtFieldsUpdate).eq("id", data.id).select("*").maybeSingle();
+      let finalRecord = !agtErr && agtUpdated ? agtUpdated : { ...data, ...agtFieldsUpdate };
+      let factplusValidation = null;
+      if (isElectronic && data) {
+        const validationInput = {
+          ...finalRecord,
+          exchange_rate: safeExchangeRate,
+          client_email: cleanClientEmail
+        };
+        const localValidation = runLocalFiscalValidation(validationInput);
+        const configured = isFactPlusConfigured();
+        let fpRef = null;
+        let fpStatus = "FE Emitida";
+        let fpMessage = "Fatura Eletr\xF3nica (FE) emitida com pr\xE9-valida\xE7\xE3o AGT local. Configure FACTPLUS_API_KEY para certifica\xE7\xE3o online autom\xE1tica.";
+        let fpValid = false;
+        let fpMode = "local-only";
+        if (!localValidation.valid) {
+          fpStatus = "FE Requer Revis\xE3o";
+          fpMessage = "Corrija os campos assinalados antes de certificar na FactPlus.";
+          fpMode = "local-check";
+        } else if (configured) {
+          fpMode = "create";
+          try {
+            const createRes = await createFactPlusDocument(validationInput, localValidation, resolvedFpDocType);
+            fpValid = createRes.success;
+            fpRef = createRes.reference;
+            fpStatus = createRes.success ? "Certificada FactPlus (FE)" : "Rejeitada pela FactPlus (FE)";
+            fpMessage = createRes.message;
+          } catch (fpErr) {
+            fpValid = false;
+            fpStatus = "FE Pendente Certifica\xE7\xE3o";
+            fpMessage = fpErr instanceof Error ? `Emitida localmente em s\xE9rie FE. A certifica\xE7\xE3o autom\xE1tica FactPlus falhou: ${fpErr.message}` : "Emitida localmente em s\xE9rie FE. Erro ao comunicar com a API FactPlus.";
+          }
+        } else {
+          fpStatus = "FE Local (Aguarda Chave FactPlus)";
+        }
+        let schemaColumnWarning = Boolean(agtErr);
+        const { data: updatedFpRecord, error: fpUpdateError } = await supabase.from("financial_records").update({
+          factplus_reference: fpRef,
+          factplus_status: fpStatus,
+          factplus_validated_at: (/* @__PURE__ */ new Date()).toISOString(),
+          factplus_message: fpMessage
+        }).eq("id", data.id).select("*").maybeSingle();
+        if (fpUpdateError) {
+          const errCode = fpUpdateError.code;
+          if (errCode === "42703" || errCode === "PGRST204") {
+            schemaColumnWarning = true;
+          }
+        } else if (updatedFpRecord) {
+          finalRecord = updatedFpRecord;
+        } else {
+          finalRecord = {
+            ...finalRecord,
+            factplus_reference: fpRef,
+            factplus_status: fpStatus,
+            factplus_message: fpMessage
+          };
+        }
+        factplusValidation = {
+          valid: fpValid,
+          configured,
+          mode: fpMode,
+          reference: fpRef,
+          factplusStatus: fpStatus,
+          message: fpMessage,
+          checks: localValidation.checks,
+          schemaColumnWarning,
+          record: finalRecord
+        };
+      }
+      await dispatchGuardianInvoiceNotification({
+        supabase,
+        record: finalRecord,
+        eventType: "invoice_created",
+        title: `Nova fatura emitida (${finalRecord.invoice_number})`,
+        body: `${finalRecord.student_name} \xB7 ${finalRecord.description} \u2014 Kz ${Number(finalRecord.amount || 0).toLocaleString("pt-PT")}${finalRecord.factplus_reference ? ` \xB7 Ref. FactPlus ${finalRecord.factplus_reference}` : ""}`
+      });
+      res.status(201).json({
+        record: finalRecord,
+        electronicMode: isElectronic,
+        factplusValidation
+      });
     } catch (error) {
       sendDbError(res, error, "Erro ao emitir fatura.");
+    }
+  });
+  router.post("/admin/financial/batch", requireAuth, requireRole(["admin"]), async (req, res) => {
+    const {
+      classroomName,
+      studentIds,
+      description,
+      amount,
+      paymentMethod,
+      dueDate,
+      docPrefix,
+      electronicMode
+    } = req.body ?? {};
+    const numericAmount = Number(amount);
+    if (typeof description !== "string" || description.trim().length < 3 || !Number.isFinite(numericAmount) || numericAmount <= 0) {
+      res.status(400).json({ error: "Indique uma descri\xE7\xE3o v\xE1lida e montante superior a zero Kz." });
+      return;
+    }
+    const isElectronic = Boolean(electronicMode) || docPrefix === "FE";
+    const safePrefix = isElectronic ? "FE" : docPrefix === "FR" || docPrefix === "PP" ? docPrefix : "FT";
+    try {
+      const supabase = getSupabaseClient();
+      let studentsQuery = supabase.from("students").select("id, name, classroom_name, responsible_name, guardian_user_id").order("student_number", { ascending: true });
+      if (Array.isArray(studentIds) && studentIds.length > 0) {
+        const cleanIds = studentIds.filter((v) => typeof v === "string" && v.trim().length > 0);
+        if (cleanIds.length === 0) {
+          res.status(400).json({ error: "Nenhuma crian\xE7a selecionada para fatura\xE7\xE3o em lote." });
+          return;
+        }
+        studentsQuery = studentsQuery.in("id", cleanIds);
+      } else if (typeof classroomName === "string" && classroomName.trim() && classroomName !== "todas") {
+        studentsQuery = studentsQuery.eq("classroom_name", classroomName.trim());
+      }
+      const { data: targetStudents, error: stError } = await studentsQuery;
+      if (stError) throw stError;
+      if (!targetStudents || targetStudents.length === 0) {
+        res.status(400).json({ error: "Nenhuma crian\xE7a matriculada encontrada para os crit\xE9rios selecionados." });
+        return;
+      }
+      const cleanDescription = description.trim();
+      const targetIds = targetStudents.map((s) => s.id);
+      const { data: existingDuplicates } = await supabase.from("financial_records").select("student_id, description").in("student_id", targetIds).ilike("description", cleanDescription);
+      const alreadyBilledIds = new Set(
+        (existingDuplicates ?? []).map((r) => r.student_id).filter((v) => typeof v === "string")
+      );
+      const guardianIds = Array.from(
+        new Set(
+          targetStudents.map((s) => s.guardian_user_id).filter((v) => typeof v === "string" && v.length > 0)
+        )
+      );
+      const nifByUserId = /* @__PURE__ */ new Map();
+      if (guardianIds.length > 0) {
+        const { data: guardianProfiles } = await supabase.from("portal_users").select("id, nif").in("id", guardianIds);
+        for (const gp of guardianProfiles ?? []) {
+          if (gp.nif && /^(999999999|\d{9,10})$/.test(String(gp.nif).replace(/\s+/g, ""))) {
+            nifByUserId.set(gp.id, String(gp.nif).replace(/\s+/g, ""));
+          }
+        }
+      }
+      const studentsToBill = targetStudents.filter((s) => !alreadyBilledIds.has(s.id));
+      const skippedCount = targetStudents.length - studentsToBill.length;
+      if (studentsToBill.length === 0) {
+        res.json({
+          createdCount: 0,
+          skippedCount,
+          records: []
+        });
+        return;
+      }
+      const year = (/* @__PURE__ */ new Date()).getFullYear();
+      let seq = await getNextInvoiceSequenceStart(supabase, safePrefix, year);
+      const resolvedDueDate = formatDatePtDisplay(dueDate);
+      const resolvedMethod = typeof paymentMethod === "string" && paymentMethod.trim() ? paymentMethod.trim() : "Multicaixa Express (MCX)";
+      const rowsToInsert = studentsToBill.map((st) => {
+        const invoiceNumber = `${safePrefix}-${year}/${String(seq).padStart(4, "0")}`;
+        seq += 1;
+        return {
+          student_id: st.id,
+          guardian_user_id: st.guardian_user_id || null,
+          student_name: st.name,
+          guardian_name: st.responsible_name || "Encarregado de Educa\xE7\xE3o",
+          nif: st.guardian_user_id && nifByUserId.get(st.guardian_user_id) || "999999999",
+          class_group: st.classroom_name || "Creche Mayelin",
+          description: cleanDescription,
+          amount: numericAmount,
+          payment_method: resolvedMethod,
+          status: "Pendente",
+          invoice_number: invoiceNumber,
+          due_date: resolvedDueDate
+        };
+      });
+      const { data: insertedRecords, error: insertErr } = await supabase.from("financial_records").insert(rowsToInsert).select("*");
+      if (insertErr) throw insertErr;
+      let finalBatchRecords = insertedRecords ?? [];
+      if (isElectronic && finalBatchRecords.length > 0) {
+        const batchFpStatus = isFactPlusConfigured() ? "FE Emitida (Pronta p/ Certifica\xE7\xE3o)" : "FE Local (Aguarda Chave FactPlus)";
+        const batchFpMessage = isFactPlusConfigured() ? 'Emitida em s\xE9rie FE. Clique em "FactPlus" para transmitir individualmente.' : "Emitida em s\xE9rie FE. Configure FACTPLUS_API_KEY para certifica\xE7\xE3o online.";
+        const { data: updatedBatchRecords, error: batchFpErr } = await supabase.from("financial_records").update({
+          factplus_status: batchFpStatus,
+          factplus_message: batchFpMessage
+        }).in(
+          "id",
+          finalBatchRecords.map((r) => r.id)
+        ).select("*");
+        if (!batchFpErr && updatedBatchRecords && updatedBatchRecords.length > 0) {
+          finalBatchRecords = updatedBatchRecords;
+        }
+      }
+      await supabase.from("students").update({ financial_status: "Pendente" }).in(
+        "id",
+        studentsToBill.map((s) => s.id)
+      );
+      await Promise.allSettled(
+        finalBatchRecords.map(
+          (rec) => dispatchGuardianInvoiceNotification({
+            supabase,
+            record: rec,
+            eventType: "invoice_created",
+            title: `Nova mensalidade emitida (${rec.invoice_number})`,
+            body: `${rec.student_name} \xB7 ${rec.description} \u2014 Kz ${Number(rec.amount || 0).toLocaleString("pt-PT")} (Vencimento: ${rec.due_date})`
+          })
+        )
+      );
+      res.status(201).json({
+        createdCount: finalBatchRecords.length || rowsToInsert.length,
+        skippedCount,
+        records: finalBatchRecords
+      });
+    } catch (error) {
+      sendDbError(res, error, "Erro ao emitir fatura\xE7\xE3o em lote.");
     }
   });
   router.patch("/admin/financial/:id/status", requireAuth, requireRole(["admin"]), async (req, res) => {
@@ -1030,15 +1697,118 @@ function createApiRouter() {
         paid_date: status === "Liquidado" ? (/* @__PURE__ */ new Date()).toLocaleDateString("pt-PT") : null
       }).eq("id", id).select("*").single();
       if (error) throw error;
+      await syncStudentFinancialStatus(supabase, data?.student_id);
       if (status === "Liquidado" && data?.factplus_reference && isFactPlusConfigured()) {
         try {
           await alterFactPlusDocument(String(data.factplus_reference), "factura", "settled");
         } catch {
         }
       }
+      if (data) {
+        await dispatchGuardianInvoiceNotification({
+          supabase,
+          record: data,
+          eventType: "invoice_status_changed",
+          title: `Fatura ${data.invoice_number}: ${status}`,
+          body: `${data.student_name} \xB7 Estado atualizado para "${status}" (${data.description} \u2014 Kz ${Number(data.amount || 0).toLocaleString("pt-PT")}).`
+        });
+      }
       res.json({ record: data });
     } catch (error) {
       sendDbError(res, error, "Erro ao atualizar estado financeiro.");
+    }
+  });
+  const VALID_EXPENSE_CATEGORIES = [
+    "Folha Salarial & Tias",
+    "Alimenta\xE7\xE3o & Cantina",
+    "Material Pedag\xF3gico",
+    "Renda, \xC1gua & Energia",
+    "Manuten\xE7\xE3o & Limpeza",
+    "Impostos & Seguran\xE7a Social",
+    "Outros Custos"
+  ];
+  router.post("/admin/expenses", requireAuth, requireRole(["admin"]), async (req, res) => {
+    const { category, description, supplierName, supplierNif, amount, paymentMethod, expenseDate, status, notes } = req.body ?? {};
+    const numericAmount = Number(amount);
+    if (typeof category !== "string" || !VALID_EXPENSE_CATEGORIES.includes(category) || typeof description !== "string" || description.trim().length < 2 || typeof supplierName !== "string" || supplierName.trim().length < 2 || !Number.isFinite(numericAmount) || numericAmount <= 0) {
+      res.status(400).json({
+        error: "Categoria, descri\xE7\xE3o, fornecedor/colaborador e montante v\xE1lido superior a zero Kz s\xE3o obrigat\xF3rios."
+      });
+      return;
+    }
+    const cleanNif = typeof supplierNif === "string" && supplierNif.trim() ? supplierNif.replace(/\s+/g, "") : null;
+    if (cleanNif && !/^(999999999|\d{9,10})$/.test(cleanNif)) {
+      res.status(400).json({ error: "NIF do fornecedor inv\xE1lido (use 9 ou 10 d\xEDgitos)." });
+      return;
+    }
+    const resolvedStatus = ["Pago", "Agendado", "Pendente"].includes(status) ? status : "Pago";
+    try {
+      const supabase = getSupabaseClient();
+      const year = (/* @__PURE__ */ new Date()).getFullYear();
+      const { data: existingRefs, error: refErr } = await supabase.from("financial_expenses").select("reference_code").ilike("reference_code", `DESP-${year}/%`);
+      if (refErr) {
+        const code = refErr.code;
+        if (code === "42P01" || code === "PGRST205") {
+          res.status(400).json({
+            error: "Tabela de despesas ainda n\xE3o criada no Supabase. Execute a atualiza\xE7\xE3o SQL de schema.sql."
+          });
+          return;
+        }
+        throw refErr;
+      }
+      let maxSeq = 0;
+      for (const row of existingRefs ?? []) {
+        const match = String(row.reference_code || "").match(/\/(\d+)$/);
+        if (match) {
+          const parsed = Number.parseInt(match[1], 10);
+          if (Number.isFinite(parsed) && parsed > maxSeq) maxSeq = parsed;
+        }
+      }
+      const referenceCode = `DESP-${year}/${String(maxSeq + 1).padStart(4, "0")}`;
+      const { data, error } = await supabase.from("financial_expenses").insert({
+        category,
+        description: description.trim(),
+        supplier_name: supplierName.trim(),
+        supplier_nif: cleanNif,
+        reference_code: referenceCode,
+        amount: numericAmount,
+        payment_method: typeof paymentMethod === "string" && paymentMethod.trim() ? paymentMethod.trim() : "Transfer\xEAncia Banc\xE1ria (AO06)",
+        expense_date: formatDatePtDisplay(expenseDate),
+        status: resolvedStatus,
+        recorded_by: req.user?.name || "Administra\xE7\xE3o",
+        notes: typeof notes === "string" && notes.trim() ? notes.trim() : null
+      }).select("*").single();
+      if (error) throw error;
+      res.status(201).json({ expense: data });
+    } catch (error) {
+      sendDbError(res, error, "Erro ao registar despesa.");
+    }
+  });
+  router.patch("/admin/expenses/:id/status", requireAuth, requireRole(["admin"]), async (req, res) => {
+    const { id } = req.params;
+    const { status } = req.body ?? {};
+    if (!["Pago", "Agendado", "Pendente"].includes(status)) {
+      res.status(400).json({ error: "Estado da despesa inv\xE1lido." });
+      return;
+    }
+    try {
+      const supabase = getSupabaseClient();
+      const { data, error } = await supabase.from("financial_expenses").update({ status }).eq("id", id).select("*").single();
+      if (error) throw error;
+      res.json({ expense: data });
+    } catch (error) {
+      sendDbError(res, error, "Erro ao atualizar estado da despesa.");
+    }
+  });
+  router.delete("/admin/expenses/:id", requireAuth, requireRole(["admin"]), async (req, res) => {
+    const { id } = req.params;
+    try {
+      const supabase = getSupabaseClient();
+      const { error } = await supabase.from("financial_expenses").delete().eq("id", id);
+      if (error) throw error;
+      res.json({ ok: true });
+    } catch (error) {
+      sendDbError(res, error, "Erro ao remover despesa.");
     }
   });
   router.get("/admin/factplus/status", requireAuth, requireRole(["admin"]), (_req, res) => {
@@ -1055,7 +1825,7 @@ function createApiRouter() {
   router.post("/admin/financial/:id/validate-factplus", requireAuth, requireRole(["admin"]), async (req, res) => {
     const { id } = req.params;
     const body = req.body ?? {};
-    const docType = body.docType === "factura-recibo" || body.docType === "proforma" ? body.docType : "factura";
+    const explicitDocType = body.docType === "factura-recibo" || body.docType === "proforma" || body.docType === "factura" ? body.docType : null;
     try {
       const supabase = getSupabaseClient();
       const { data: record, error: fetchError } = await supabase.from("financial_records").select("*").eq("id", id).maybeSingle();
@@ -1064,6 +1834,9 @@ function createApiRouter() {
         res.status(404).json({ error: "Fatura n\xE3o encontrada." });
         return;
       }
+      const invUpper = String(record.invoice_number || "").toUpperCase();
+      const storedFpDocType = record.factplus_doc_type === "factura-recibo" || record.factplus_doc_type === "proforma" || record.factplus_doc_type === "factura" ? record.factplus_doc_type : null;
+      const docType = explicitDocType || storedFpDocType || (invUpper.startsWith("FR") ? "factura-recibo" : invUpper.startsWith("PP") ? "proforma" : invUpper.startsWith("FE") && record.status === "Liquidado" ? "factura-recibo" : "factura");
       const localValidation = runLocalFiscalValidation(record);
       const configured = isFactPlusConfigured();
       if (!localValidation.valid) {
@@ -1110,7 +1883,7 @@ function createApiRouter() {
         const createRes = await createFactPlusDocument(record, localValidation, docType);
         valid = createRes.success;
         resultRef = createRes.reference;
-        statusLabel = createRes.success ? "Certificada FactPlus" : "Rejeitada pela FactPlus";
+        statusLabel = createRes.success ? invUpper.startsWith("FE") ? "Certificada FactPlus (FE)" : "Certificada FactPlus" : "Rejeitada pela FactPlus";
         message = createRes.message;
       }
       let updatedRecord = record;
@@ -1131,6 +1904,15 @@ function createApiRouter() {
       } else if (savedRecord) {
         updatedRecord = savedRecord;
       }
+      if (valid) {
+        await dispatchGuardianInvoiceNotification({
+          supabase,
+          record: updatedRecord,
+          eventType: "invoice_certified",
+          title: `Fatura validada eletronicamente (${updatedRecord.invoice_number})`,
+          body: `${updatedRecord.student_name} \xB7 ${statusLabel}${resultRef ? ` \xB7 Ref. ${resultRef}` : ""}`
+        });
+      }
       res.json({
         valid,
         configured: true,
@@ -1144,6 +1926,66 @@ function createApiRouter() {
       });
     } catch (error) {
       const errMsg = error instanceof Error ? error.message : "Erro ao comunicar com a API FactPlus.";
+      res.status(502).json({ error: errMsg });
+    }
+  });
+  router.post("/admin/financial/:id/cancel-factplus", requireAuth, requireRole(["admin"]), async (req, res) => {
+    const { id } = req.params;
+    const { reason } = req.body ?? {};
+    const cleanReason = typeof reason === "string" && reason.trim() ? reason.trim().slice(0, 200) : "Anula\xE7\xE3o solicitada pela administra\xE7\xE3o escolar";
+    try {
+      const supabase = getSupabaseClient();
+      const { data: record, error: fetchError } = await supabase.from("financial_records").select("*").eq("id", id).maybeSingle();
+      if (fetchError) throw fetchError;
+      if (!record) {
+        res.status(404).json({ error: "Fatura n\xE3o encontrada." });
+        return;
+      }
+      let message = `Documento marcado como anulado (${cleanReason}).`;
+      if (record.factplus_reference && isFactPlusConfigured()) {
+        const docType = record.factplus_doc_type === "factura-recibo" || record.invoice_number?.startsWith("FR") ? "factura-recibo" : "factura";
+        const alterRes = await alterFactPlusDocument(
+          String(record.factplus_reference),
+          docType,
+          "canceled",
+          cleanReason
+        );
+        if (!alterRes.success) {
+          res.status(400).json({ error: alterRes.message || "FactPlus recusou a anula\xE7\xE3o do documento." });
+          return;
+        }
+        message = alterRes.message;
+      }
+      const { data: updated, error: updateErr } = await supabase.from("financial_records").update({
+        factplus_status: "Anulada (FactPlus)",
+        factplus_validated_at: (/* @__PURE__ */ new Date()).toISOString(),
+        factplus_message: message
+      }).eq("id", id).select("*").maybeSingle();
+      if (updateErr) {
+        const errCode = updateErr.code;
+        if (errCode !== "42703" && errCode !== "PGRST204") {
+          throw updateErr;
+        }
+      }
+      const canceledRecord = updated || {
+        ...record,
+        factplus_status: "Anulada (FactPlus)",
+        factplus_message: message
+      };
+      await dispatchGuardianInvoiceNotification({
+        supabase,
+        record: canceledRecord,
+        eventType: "invoice_canceled",
+        title: `Fatura cancelada (${record.invoice_number})`,
+        body: `${record.student_name} \xB7 ${message}`
+      });
+      res.json({
+        ok: true,
+        message,
+        record: canceledRecord
+      });
+    } catch (error) {
+      const errMsg = error instanceof Error ? error.message : "Erro ao anular documento na FactPlus.";
       res.status(502).json({ error: errMsg });
     }
   });
@@ -1584,7 +2426,7 @@ function createApiRouter() {
         res.status(403).json({ error: "Sem permiss\xE3o para assinar este documento." });
         return;
       }
-      const signatureHash = `sha256-${crypto2.createHash("sha256").update(`${id}:${req.user?.id}:${Date.now()}`).digest("hex").slice(0, 24)}`;
+      const signatureHash = `sha256-${crypto3.createHash("sha256").update(`${id}:${req.user?.id}:${Date.now()}`).digest("hex").slice(0, 24)}`;
       const { data: updated, error: updErr } = await supabase.from("digital_consents").update({
         signed: true,
         signer: `${req.user?.name || "Encarregado"} (PIN Validado)`,
@@ -1636,16 +2478,198 @@ function createApiRouter() {
         res.status(403).json({ error: "Sem permiss\xE3o para liquidar esta fatura." });
         return;
       }
+      if (rec.status === "Liquidado") {
+        res.json({ record: rec });
+        return;
+      }
       const { data: updated, error: updErr } = await supabase.from("financial_records").update({
         status: "Liquidado",
         payment_method: typeof method === "string" && method.trim() ? method.trim() : "Multicaixa Express (MCX)",
         paid_date: (/* @__PURE__ */ new Date()).toLocaleDateString("pt-PT")
       }).eq("id", id).select("*").single();
       if (updErr) throw updErr;
+      await syncStudentFinancialStatus(supabase, updated?.student_id);
+      if (updated?.factplus_reference && isFactPlusConfigured()) {
+        try {
+          await alterFactPlusDocument(String(updated.factplus_reference), "factura", "settled");
+        } catch {
+        }
+      }
       res.json({ record: updated });
     } catch (error) {
       sendDbError(res, error, "Erro ao registar pagamento.");
     }
+  });
+  router.get("/admin/push/vapid-status", requireAuth, requireRole(["admin"]), async (_req, res) => {
+    try {
+      const supabase = getSupabaseClient();
+      const status = await ensureVapidKeysInDb(supabase, { rotate: false });
+      res.json(status);
+    } catch (error) {
+      sendDbError(res, error, "Erro ao verificar chaves VAPID em portal_config.");
+    }
+  });
+  router.post("/admin/push/generate-vapid", requireAuth, requireRole(["admin"]), async (req, res) => {
+    const rotate = Boolean(req.body?.rotate);
+    try {
+      const supabase = getSupabaseClient();
+      const status = await ensureVapidKeysInDb(supabase, { rotate });
+      if (status.schemaMissing) {
+        res.status(503).json({
+          error: "A tabela portal_config ainda n\xE3o existe no Supabase. Execute primeiro o script supabase/schema.sql no SQL Editor."
+        });
+        return;
+      }
+      res.json({ ok: true, ...status });
+    } catch (error) {
+      sendDbError(res, error, "Erro ao gerar e gravar chaves VAPID em portal_config.");
+    }
+  });
+  router.get("/guardian/push/vapid-public-key", requireAuth, requireRole(["pais", "admin"]), async (_req, res) => {
+    try {
+      const supabase = isSupabaseConfigured() ? getSupabaseClient() : void 0;
+      const keys = await getVapidKeys(supabase);
+      res.json({ publicKey: keys.publicKey });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Erro ao obter chave p\xFAblica Push.";
+      res.status(500).json({ error: msg });
+    }
+  });
+  router.post("/guardian/push/subscribe", requireAuth, requireRole(["pais", "admin"]), async (req, res) => {
+    const userId = req.user.id;
+    const { subscription } = req.body ?? {};
+    const endpoint = typeof subscription?.endpoint === "string" ? subscription.endpoint.trim() : "";
+    const p256dh = typeof subscription?.keys?.p256dh === "string" ? subscription.keys.p256dh.trim() : "";
+    const authKey = typeof subscription?.keys?.auth === "string" ? subscription.keys.auth.trim() : "";
+    if (!endpoint || !endpoint.startsWith("https://") || !p256dh || !authKey) {
+      res.status(400).json({ error: "Subscri\xE7\xE3o Web Push inv\xE1lida." });
+      return;
+    }
+    try {
+      const supabase = getSupabaseClient();
+      const { error } = await supabase.from("push_subscriptions").upsert(
+        {
+          user_id: userId,
+          endpoint,
+          p256dh,
+          auth: authKey,
+          user_agent: typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"].slice(0, 250) : null
+        },
+        { onConflict: "endpoint" }
+      );
+      if (error) {
+        const errCode = error.code;
+        if (errCode === "42P01" || errCode === "PGRST205") {
+          res.json({ ok: true, schemaWarning: true });
+          return;
+        }
+        throw error;
+      }
+      res.status(201).json({ ok: true });
+    } catch (error) {
+      sendDbError(res, error, "Erro ao registar subscri\xE7\xE3o Push.");
+    }
+  });
+  router.delete("/guardian/push/subscribe", requireAuth, requireRole(["pais", "admin"]), async (req, res) => {
+    const userId = req.user.id;
+    const { endpoint } = req.body ?? {};
+    if (typeof endpoint !== "string" || !endpoint.trim()) {
+      res.status(400).json({ error: "Endpoint obrigat\xF3rio." });
+      return;
+    }
+    try {
+      const supabase = getSupabaseClient();
+      const { error } = await supabase.from("push_subscriptions").delete().eq("user_id", userId).eq("endpoint", endpoint.trim());
+      if (error) {
+        const errCode = error.code;
+        if (errCode !== "42P01" && errCode !== "PGRST205") {
+          throw error;
+        }
+      }
+      res.json({ ok: true });
+    } catch (error) {
+      sendDbError(res, error, "Erro ao remover subscri\xE7\xE3o Push.");
+    }
+  });
+  router.get("/guardian/notifications", requireAuth, requireRole(["pais", "admin"]), async (req, res) => {
+    const userId = req.user.id;
+    try {
+      const supabase = getSupabaseClient();
+      const { data, error } = await supabase.from("portal_notifications").select("*").eq("user_id", userId).order("created_at", { ascending: false }).limit(40);
+      if (error) {
+        const errCode = error.code;
+        if (errCode === "42P01" || errCode === "PGRST205") {
+          res.json({ notifications: [], unreadCount: 0, schemaWarning: true });
+          return;
+        }
+        throw error;
+      }
+      const notifications = data ?? [];
+      const unreadCount = notifications.filter((n) => !n.read).length;
+      res.json({ notifications, unreadCount });
+    } catch (error) {
+      sendDbError(res, error, "Erro ao carregar notifica\xE7\xF5es.");
+    }
+  });
+  router.post("/guardian/notifications/:id/read", requireAuth, requireRole(["pais", "admin"]), async (req, res) => {
+    const userId = req.user.id;
+    const { id } = req.params;
+    try {
+      const supabase = getSupabaseClient();
+      const { error } = await supabase.from("portal_notifications").update({ read: true }).eq("id", id).eq("user_id", userId);
+      if (error) {
+        const errCode = error.code;
+        if (errCode !== "42P01" && errCode !== "PGRST205") throw error;
+      }
+      res.json({ ok: true });
+    } catch (error) {
+      sendDbError(res, error, "Erro ao atualizar notifica\xE7\xE3o.");
+    }
+  });
+  router.post("/guardian/notifications/read-all", requireAuth, requireRole(["pais", "admin"]), async (req, res) => {
+    const userId = req.user.id;
+    try {
+      const supabase = getSupabaseClient();
+      const { error } = await supabase.from("portal_notifications").update({ read: true }).eq("user_id", userId).eq("read", false);
+      if (error) {
+        const errCode = error.code;
+        if (errCode !== "42P01" && errCode !== "PGRST205") throw error;
+      }
+      res.json({ ok: true });
+    } catch (error) {
+      sendDbError(res, error, "Erro ao marcar notifica\xE7\xF5es como lidas.");
+    }
+  });
+  router.get("/guardian/notifications/stream", requireAuth, requireRole(["pais", "admin"]), async (req, res) => {
+    const userId = req.user.id;
+    const sinceRaw = typeof req.query.since === "string" ? req.query.since.trim() : "";
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders?.();
+    res.write(`event: connected
+data: ${JSON.stringify({ userId, connectedAt: (/* @__PURE__ */ new Date()).toISOString() })}
+
+`);
+    if (sinceRaw && !Number.isNaN(Date.parse(sinceRaw)) && isSupabaseConfigured()) {
+      try {
+        const supabase = getSupabaseClient();
+        const { data: missed } = await supabase.from("portal_notifications").select("*").eq("user_id", userId).gt("created_at", sinceRaw).order("created_at", { ascending: true }).limit(20);
+        for (const item of missed ?? []) {
+          res.write(`id: ${item.id}
+event: invoice_notification
+data: ${JSON.stringify(item)}
+
+`);
+        }
+      } catch {
+      }
+    }
+    const unsubscribe = subscribeNotificationStream(userId, res);
+    req.on("close", () => {
+      unsubscribe();
+    });
   });
   return router;
 }

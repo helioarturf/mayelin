@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Users,
@@ -25,7 +25,10 @@ import {
   Loader2,
   AlertCircle,
   Download,
-  Paperclip
+  Paperclip,
+  Bell,
+  BellRing,
+  BellOff
 } from 'lucide-react';
 import {
   portalApi,
@@ -36,11 +39,13 @@ import {
   type DbFinancialRecord,
   type DbPickupAuthorization,
   type DbPortalMessage,
+  type DbPortalNotification,
   type DbRoutineLog,
   type DbStudent,
   type ObservationCategory
 } from '../lib/api';
 import { formatEducatorName } from '../utils/formatters';
+import { getInvoiceDocTypeCode, getInvoiceDocTypeLabel } from '../utils/billingExport';
 
 interface GuardianSchoolDashboardProps {
   authToken: string;
@@ -89,6 +94,180 @@ function formatCurrencyKz(amount: number): string {
   })}`;
 }
 
+function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = window.atob(base64);
+  const buffer = new ArrayBuffer(rawData.length);
+  const outputArray = new Uint8Array(buffer);
+  for (let i = 0; i < rawData.length; ++i) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
+function getNotificationAccent(eventType: DbPortalNotification['event_type']): {
+  badgeBg: string;
+  label: string;
+} {
+  switch (eventType) {
+    case 'invoice_created':
+      return { badgeBg: 'bg-amber-100 text-amber-800', label: 'Nova Fatura' };
+    case 'invoice_certified':
+      return { badgeBg: 'bg-sky-100 text-sky-900', label: 'Validada FactPlus' };
+    case 'invoice_canceled':
+      return { badgeBg: 'bg-rose-100 text-rose-800', label: 'Cancelada' };
+    case 'invoice_status_changed':
+    default:
+      return { badgeBg: 'bg-emerald-100 text-emerald-800', label: 'Estado Atualizado' };
+  }
+}
+
+interface FactPlusBadgeMeta {
+  variant: 'certified' | 'pending' | 'rejected' | 'canceled' | 'standard';
+  label: string;
+  shortLabel: string;
+  tooltip: string;
+  isElectronic: boolean;
+}
+
+function getFactPlusBadgeMeta(record: DbFinancialRecord): FactPlusBadgeMeta {
+  const isElectronic = getInvoiceDocTypeCode(record.invoice_number) === 'FE';
+  const statusRaw = (record.factplus_status || '').trim();
+  const statusLower = statusRaw.toLowerCase();
+  const hasRef = Boolean(record.factplus_reference && record.factplus_reference.trim());
+
+  if (statusLower.includes('anulada')) {
+    return {
+      variant: 'canceled',
+      label: 'Anulada na FactPlus',
+      shortLabel: 'Anulada (FactPlus)',
+      tooltip: record.factplus_message || 'Documento anulado junto da FactPlus / AGT.',
+      isElectronic
+    };
+  }
+
+  if (
+    statusLower.includes('certificada') ||
+    statusLower.includes('validada na factplus') ||
+    (statusLower.includes('validada') && !statusLower.includes('não validada')) ||
+    (hasRef &&
+      !statusLower.includes('rejeitada') &&
+      !statusLower.includes('não validada') &&
+      !statusLower.includes('requer'))
+  ) {
+    return {
+      variant: 'certified',
+      label: isElectronic ? 'FE Emitida & Validada FactPlus' : 'Validada na FactPlus',
+      shortLabel: isElectronic ? 'FE · Validada FactPlus' : 'Validada FactPlus',
+      tooltip: [
+        statusRaw || 'Validada eletronicamente via FactPlus',
+        hasRef ? `Ref. FactPlus: ${record.factplus_reference}` : null,
+        record.factplus_validated_at ? `Validada em ${formatDatePt(record.factplus_validated_at)}` : null,
+        record.factplus_message || null
+      ]
+        .filter(Boolean)
+        .join(' · '),
+      isElectronic
+    };
+  }
+
+  if (
+    statusLower.includes('rejeitada') ||
+    statusLower.includes('não validada') ||
+    statusLower.includes('inválid') ||
+    statusLower.includes('revisão')
+  ) {
+    return {
+      variant: 'rejected',
+      label: isElectronic ? 'FE · Não Validada na FactPlus' : 'Não Validada na FactPlus',
+      shortLabel: isElectronic ? 'FE · Não Validada' : 'Não Validada',
+      tooltip:
+        record.factplus_message ||
+        statusRaw ||
+        'Validação eletrónica pendente de revisão pela Secretaria.',
+      isElectronic
+    };
+  }
+
+  if (
+    isElectronic ||
+    statusLower.includes('local') ||
+    statusLower.includes('pendente') ||
+    statusLower.includes('pronta') ||
+    statusLower.includes('emitida')
+  ) {
+    return {
+      variant: 'pending',
+      label: isElectronic ? 'FE Emitida · Aguarda FactPlus' : 'Em Processamento FactPlus',
+      shortLabel: isElectronic ? 'FE · Aguarda FactPlus' : 'Aguarda FactPlus',
+      tooltip:
+        record.factplus_message ||
+        statusRaw ||
+        'Fatura eletrónica emitida e a aguardar validação online na FactPlus.',
+      isElectronic
+    };
+  }
+
+  return {
+    variant: 'standard',
+    label: 'Emissão Padrão (Sem FactPlus)',
+    shortLabel: 'Sem Validação FactPlus',
+    tooltip: 'Fatura emitida em série padrão sem certificação eletrónica FactPlus.',
+    isElectronic: false
+  };
+}
+
+function FactPlusStatusBadge({
+  record,
+  compact = false
+}: {
+  record: DbFinancialRecord;
+  compact?: boolean;
+}) {
+  const meta = getFactPlusBadgeMeta(record);
+  const badgeClasses =
+    meta.variant === 'certified'
+      ? 'bg-sky-50 text-sky-900 border border-sky-200'
+      : meta.variant === 'pending'
+      ? 'bg-amber-50 text-amber-900 border border-amber-200'
+      : meta.variant === 'rejected'
+      ? 'bg-rose-50 text-rose-800 border border-rose-200'
+      : meta.variant === 'canceled'
+      ? 'bg-stone-100 text-stone-700 border border-stone-300'
+      : 'bg-[#faebe1]/70 text-[#5c3f42] border border-[#eee0d6]';
+
+  const Icon =
+    meta.variant === 'certified'
+      ? ShieldCheck
+      : meta.variant === 'pending'
+      ? Clock
+      : meta.variant === 'rejected' || meta.variant === 'canceled'
+      ? AlertCircle
+      : FileText;
+
+  const iconColor =
+    meta.variant === 'certified'
+      ? 'text-[#00a6c0]'
+      : meta.variant === 'pending'
+      ? 'text-amber-600'
+      : meta.variant === 'rejected'
+      ? 'text-rose-600'
+      : meta.variant === 'canceled'
+      ? 'text-stone-500'
+      : 'text-[#8c6b6d]';
+
+  return (
+    <span
+      title={meta.tooltip}
+      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold w-fit whitespace-nowrap ${badgeClasses}`}
+    >
+      <Icon className={`w-3 h-3 shrink-0 ${iconColor}`} />
+      <span>{compact ? meta.shortLabel : meta.label}</span>
+    </span>
+  );
+}
+
 export default function GuardianSchoolDashboard({
   authToken,
   currentUser,
@@ -114,11 +293,33 @@ export default function GuardianSchoolDashboard({
   const [activeChildId, setActiveChildId] = useState<string>('');
   const [obsCategoryFilter, setObsCategoryFilter] = useState<string>('todas');
 
+  // Notifications, SSE & Web Push state
+  const [notifications, setNotifications] = useState<DbPortalNotification[]>([]);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [sseConnected, setSseConnected] = useState(false);
+  const [pushPermission, setPushPermission] = useState<NotificationPermission | 'unsupported'>(() =>
+    typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported'
+  );
+  const [pushSubscribed, setPushSubscribed] = useState(false);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushEndpoint, setPushEndpoint] = useState<string | null>(null);
+
+  const seenNotificationIdsRef = useRef<Set<string>>(new Set());
+  const lastNotificationAtRef = useRef<string>(new Date().toISOString());
+  const notificationPopoverRef = useRef<HTMLDivElement | null>(null);
+  const pushSubscribedRef = useRef(false);
+
+  useEffect(() => {
+    pushSubscribedRef.current = pushSubscribed;
+  }, [pushSubscribed]);
+
   // Toast Notification
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
-    setTimeout(() => setToastMessage(null), 4000);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToastMessage(null), 5000);
   }, []);
 
   // Modals
@@ -169,9 +370,333 @@ export default function GuardianSchoolDashboard({
     }
   }, [authToken]);
 
+  const refreshFinancialOnly = useCallback(async () => {
+    try {
+      const data = await portalApi.getGuardianWorkspace(authToken);
+      setChildren(data.children);
+      setFinancialRecords(data.financialRecords);
+    } catch {
+      // Non-blocking background sync
+    }
+  }, [authToken]);
+
+  const loadNotifications = useCallback(async () => {
+    try {
+      const res = await portalApi.getGuardianNotifications(authToken);
+      const list = res.notifications || [];
+      for (const item of list) {
+        seenNotificationIdsRef.current.add(item.id);
+      }
+      if (list[0]?.created_at) {
+        lastNotificationAtRef.current = list[0].created_at;
+      }
+      setNotifications(list);
+    } catch {
+      // Ignore transient notification fetch error
+    }
+  }, [authToken]);
+
   useEffect(() => {
     loadWorkspace();
-  }, [loadWorkspace]);
+    loadNotifications();
+  }, [loadWorkspace, loadNotifications]);
+
+  // Check existing Web Push subscription & permission
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      setPushPermission('unsupported');
+      return;
+    }
+    setPushPermission(Notification.permission);
+
+    if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
+
+    let cancelled = false;
+    navigator.serviceWorker
+      .getRegistration()
+      .then((reg) => (reg ? reg.pushManager.getSubscription() : null))
+      .then((sub) => {
+        if (cancelled) return;
+        setPushSubscribed(Boolean(sub));
+        setPushEndpoint(sub?.endpoint || null);
+      })
+      .catch(() => {
+        // Ignore service worker lookup error
+      });
+
+    const handleSwMessage = (event: MessageEvent) => {
+      if (event.data && event.data.type === 'MAYELIN_OPEN_FINANCE') {
+        setActiveSection('finance');
+        setNotificationsOpen(false);
+        refreshFinancialOnly();
+        loadNotifications();
+      }
+    };
+
+    navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    return () => {
+      cancelled = true;
+      navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+    };
+  }, [loadNotifications, refreshFinancialOnly]);
+
+  // Close notification popover on outside click
+  useEffect(() => {
+    if (!notificationsOpen) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (
+        notificationPopoverRef.current &&
+        !notificationPopoverRef.current.contains(event.target as Node)
+      ) {
+        setNotificationsOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    return () => document.removeEventListener('mousedown', handlePointerDown);
+  }, [notificationsOpen]);
+
+  const handleIncomingNotification = useCallback(
+    (notif: DbPortalNotification) => {
+      if (!notif || !notif.id) return;
+      if (seenNotificationIdsRef.current.has(notif.id)) return;
+      seenNotificationIdsRef.current.add(notif.id);
+      if (notif.created_at) {
+        lastNotificationAtRef.current = notif.created_at;
+      }
+
+      setNotifications((prev) => [notif, ...prev.filter((item) => item.id !== notif.id)].slice(0, 40));
+      showToast(`${notif.title} — ${notif.body}`);
+      refreshFinancialOnly();
+
+      // If browser Notifications are granted without active Service Worker push subscription,
+      // surface a native alert when the tab is in background
+      if (
+        typeof window !== 'undefined' &&
+        'Notification' in window &&
+        Notification.permission === 'granted' &&
+        !pushSubscribedRef.current &&
+        document.visibilityState === 'hidden'
+      ) {
+        try {
+          new Notification(notif.title, {
+            body: notif.body,
+            icon: '/icons/icon-192.png',
+            tag: notif.id
+          });
+        } catch {
+          // Ignore environments where window.Notification constructor is disallowed
+        }
+      }
+    },
+    [refreshFinancialOnly, showToast]
+  );
+
+  // Real-time Server-Sent Events (SSE) subscription for instant invoice alerts
+  useEffect(() => {
+    if (!authToken) return;
+    const controller = new AbortController();
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let attempt = 0;
+
+    const connectStream = async () => {
+      if (controller.signal.aborted) return;
+      try {
+        const sinceParam = encodeURIComponent(lastNotificationAtRef.current);
+        const response = await fetch(`/api/guardian/notifications/stream?since=${sinceParam}`, {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${authToken}`,
+            Accept: 'text/event-stream'
+          },
+          cache: 'no-store',
+          signal: controller.signal
+        });
+
+        if (!response.ok || !response.body) {
+          throw new Error(`SSE status ${response.status}`);
+        }
+
+        setSseConnected(true);
+        attempt = 0;
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (!controller.signal.aborted) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+
+          let boundaryIdx = buffer.indexOf('\n\n');
+          while (boundaryIdx !== -1) {
+            const rawBlock = buffer.slice(0, boundaryIdx);
+            buffer = buffer.slice(boundaryIdx + 2);
+
+            let eventName = 'message';
+            const dataLines: string[] = [];
+
+            for (const line of rawBlock.split('\n')) {
+              if (!line || line.startsWith(':')) continue;
+              if (line.startsWith('event:')) {
+                eventName = line.slice(6).trim();
+              } else if (line.startsWith('data:')) {
+                dataLines.push(line.slice(5).trim());
+              }
+            }
+
+            if (eventName === 'invoice_notification' && dataLines.length > 0) {
+              try {
+                const payload = JSON.parse(dataLines.join('\n')) as DbPortalNotification;
+                handleIncomingNotification(payload);
+              } catch {
+                // Ignore malformed SSE event payload
+              }
+            }
+
+            boundaryIdx = buffer.indexOf('\n\n');
+          }
+        }
+      } catch {
+        // Connection aborted or closed; fall through to reconnect if still mounted
+      } finally {
+        if (!controller.signal.aborted) {
+          setSseConnected(false);
+          const delay = Math.min(1500 * Math.pow(2, attempt), 15000);
+          attempt += 1;
+          reconnectTimer = setTimeout(connectStream, delay);
+        }
+      }
+    };
+
+    const handleVisibilityOrOnline = () => {
+      if (document.visibilityState === 'visible' && navigator.onLine) {
+        loadNotifications();
+        refreshFinancialOnly();
+      }
+    };
+
+    connectStream();
+    window.addEventListener('online', handleVisibilityOrOnline);
+    document.addEventListener('visibilitychange', handleVisibilityOrOnline);
+
+    return () => {
+      controller.abort();
+      setSseConnected(false);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      window.removeEventListener('online', handleVisibilityOrOnline);
+      document.removeEventListener('visibilitychange', handleVisibilityOrOnline);
+    };
+  }, [authToken, handleIncomingNotification, loadNotifications, refreshFinancialOnly]);
+
+  const getOrRegisterServiceWorker = async (): Promise<ServiceWorkerRegistration> => {
+    const existing = await navigator.serviceWorker.getRegistration();
+    if (existing) {
+      if (existing.active) return existing;
+      return navigator.serviceWorker.ready;
+    }
+    const registered = await navigator.serviceWorker.register('/push-sw.js', { scope: '/' });
+    return registered.active ? registered : navigator.serviceWorker.ready;
+  };
+
+  const handleEnablePush = async () => {
+    if (
+      typeof window === 'undefined' ||
+      !('Notification' in window) ||
+      !('serviceWorker' in navigator) ||
+      !('PushManager' in window)
+    ) {
+      setPushPermission('unsupported');
+      showToast('Este navegador não suporta notificações Web Push. Os alertas no portal continuam ativos.');
+      return;
+    }
+
+    setPushBusy(true);
+    try {
+      const permission = await Notification.requestPermission();
+      setPushPermission(permission);
+      if (permission !== 'granted') {
+        showToast(
+          permission === 'denied'
+            ? 'Permissão de notificações bloqueada nas definições do navegador.'
+            : 'Permissão de notificações não concedida.'
+        );
+        return;
+      }
+
+      const registration = await getOrRegisterServiceWorker();
+      const { publicKey } = await portalApi.getVapidPublicKey(authToken);
+      let subscription = await registration.pushManager.getSubscription();
+      if (!subscription) {
+        subscription = await registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(publicKey)
+        });
+      }
+
+      const jsonSub = subscription.toJSON();
+      await portalApi.subscribePush(authToken, jsonSub);
+      setPushSubscribed(true);
+      setPushEndpoint(subscription.endpoint);
+      showToast('Notificações Push ativadas! Receberá alertas instantâneos de novas faturas.');
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível ativar as notificações push neste dispositivo.';
+      showToast(message);
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleDisablePush = async () => {
+    if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
+    setPushBusy(true);
+    try {
+      const registration = await navigator.serviceWorker.getRegistration();
+      const subscription = registration ? await registration.pushManager.getSubscription() : null;
+      const endpoint = subscription?.endpoint || pushEndpoint;
+      if (endpoint) {
+        await portalApi.unsubscribePush(authToken, endpoint);
+      }
+      if (subscription) {
+        await subscription.unsubscribe();
+      }
+      setPushSubscribed(false);
+      setPushEndpoint(null);
+      showToast('Notificações Push desativadas neste dispositivo.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Erro ao desativar notificações push.');
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleNotificationClick = async (notif: DbPortalNotification) => {
+    if (!notif.read) {
+      setNotifications((prev) =>
+        prev.map((item) => (item.id === notif.id ? { ...item, read: true } : item))
+      );
+      portalApi.markNotificationRead(authToken, notif.id).catch(() => {});
+    }
+    setNotificationsOpen(false);
+    setActiveSection('finance');
+  };
+
+  const handleMarkAllNotificationsRead = async () => {
+    setNotifications((prev) => prev.map((item) => ({ ...item, read: true })));
+    try {
+      await portalApi.markAllNotificationsRead(authToken);
+    } catch {
+      // Ignore transient error
+    }
+  };
+
+  const unreadNotificationCount = useMemo(
+    () => notifications.filter((item) => !item.read).length,
+    [notifications]
+  );
 
   const activeChild = useMemo(
     () => children.find((c) => c.id === activeChildId) || children[0] || null,
@@ -307,7 +832,20 @@ export default function GuardianSchoolDashboard({
     setSubmitting(true);
     try {
       const { record } = await portalApi.payInvoice(authToken, payModalRecord.id, selectedPayMethod);
-      setFinancialRecords((prev) => prev.map((r) => (r.id === record.id ? record : r)));
+      const nextFinancial = financialRecords.map((r) => (r.id === record.id ? record : r));
+      setFinancialRecords(nextFinancial);
+      if (record.student_id) {
+        const hasOtherOpen = nextFinancial.some(
+          (r) => r.student_id === record.student_id && r.status !== 'Liquidado'
+        );
+        setChildren((prev) =>
+          prev.map((ch) =>
+            ch.id === record.student_id
+              ? { ...ch, financial_status: hasOtherOpen ? 'Pendente' : 'Regularizada' }
+              : ch
+          )
+        );
+      }
       setPayModalRecord(null);
       showToast(`Liquidação da fatura ${record.invoice_number} registada com sucesso.`);
     } catch (err) {
@@ -373,7 +911,10 @@ export default function GuardianSchoolDashboard({
       <div className="flex items-center justify-between md:justify-end gap-2 shrink-0 flex-wrap">
         <button
           type="button"
-          onClick={loadWorkspace}
+          onClick={() => {
+            loadWorkspace();
+            loadNotifications();
+          }}
           disabled={loading}
           className="px-3 py-1.5 rounded-lg bg-[#faebe1] hover:bg-[#eee0d6] text-[#5c3f42] text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap"
           title="Atualizar dados"
@@ -400,6 +941,112 @@ export default function GuardianSchoolDashboard({
               : 'Propinas em Dia'}
           </span>
         </button>
+
+        <div className="relative" ref={notificationPopoverRef}>
+          <button
+            type="button"
+            onClick={() => setNotificationsOpen((prev) => !prev)}
+            className="relative p-2 rounded-lg text-[#5c3f42] hover:bg-[#faebe1] transition-colors cursor-pointer"
+            aria-label="Notificações de faturação"
+            aria-expanded={notificationsOpen}
+          >
+            {unreadNotificationCount > 0 ? (
+              <BellRing className="w-4 h-4 text-[#fd9924]" />
+            ) : (
+              <Bell className="w-4 h-4 text-[#5c3f42]" />
+            )}
+            {unreadNotificationCount > 0 && (
+              <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-[#ed145b] text-white text-[10px] font-extrabold flex items-center justify-center tabular-nums">
+                {unreadNotificationCount > 9 ? '9+' : unreadNotificationCount}
+              </span>
+            )}
+          </button>
+
+          {notificationsOpen && (
+            <div className="absolute right-0 mt-2 w-[320px] sm:w-[370px] bg-white rounded-2xl border border-[#eee0d6] shadow-xl z-50 overflow-hidden">
+              <div className="px-4 py-3 bg-[#fff8f5] border-b border-[#eee0d6] flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-extrabold text-[#211a14] font-['Quicksand']">
+                    Alertas de Faturação
+                  </h3>
+                  <span className="text-[10px] text-[#8c6b6d] flex items-center gap-1.5 mt-0.5">
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        sseConnected ? 'bg-emerald-500' : 'bg-amber-400'
+                      }`}
+                    />
+                    <span>{sseConnected ? 'Ligação em tempo real ativa' : 'A sincronizar ligação...'}</span>
+                  </span>
+                </div>
+                {unreadNotificationCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleMarkAllNotificationsRead}
+                    className="text-[11px] font-bold text-[#00a6c0] hover:underline cursor-pointer"
+                  >
+                    Marcar todas como lidas
+                  </button>
+                )}
+              </div>
+
+              {pushPermission !== 'unsupported' && !pushSubscribed && (
+                <div className="px-4 py-2.5 bg-sky-50/70 border-b border-sky-100 flex items-center justify-between gap-2 text-[11px]">
+                  <span className="text-sky-900 font-semibold">
+                    Ative Push para alertas no dispositivo
+                  </span>
+                  <button
+                    type="button"
+                    disabled={pushBusy}
+                    onClick={handleEnablePush}
+                    className="px-2.5 py-1 rounded-lg bg-[#00a6c0] hover:bg-sky-700 text-white font-bold cursor-pointer shrink-0 disabled:opacity-60"
+                  >
+                    {pushBusy ? 'A ativar...' : 'Ativar'}
+                  </button>
+                </div>
+              )}
+
+              <div className="max-h-80 overflow-y-auto divide-y divide-[#eee0d6]">
+                {notifications.length > 0 ? (
+                  notifications.map((notif) => {
+                    const accent = getNotificationAccent(notif.event_type);
+                    return (
+                      <button
+                        key={notif.id}
+                        type="button"
+                        onClick={() => handleNotificationClick(notif)}
+                        className={`w-full text-left px-4 py-3 hover:bg-[#fff8f5] transition-colors flex flex-col gap-1 cursor-pointer ${
+                          !notif.read ? 'bg-amber-50/40' : 'bg-white'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${accent.badgeBg}`}>
+                            {accent.label}
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            {!notif.read && <span className="w-2 h-2 rounded-full bg-[#ed145b]" />}
+                            <span className="text-[10px] text-[#8c6b6d] tabular-nums">
+                              {formatDatePt(notif.created_at)}
+                            </span>
+                          </div>
+                        </div>
+                        <span className="text-xs font-bold text-[#211a14] leading-snug">
+                          {notif.title}
+                        </span>
+                        <span className="text-[11px] text-[#5c3f42] leading-snug">
+                          {notif.body}
+                        </span>
+                      </button>
+                    );
+                  })
+                ) : (
+                  <div className="px-4 py-8 text-center text-xs text-[#5c3f42]">
+                    Ainda sem alertas de faturação recebidos. Quando a Secretaria emitir ou atualizar uma fatura, verá aqui instantaneamente.
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
 
         <button
           type="button"
@@ -839,14 +1486,17 @@ export default function GuardianSchoolDashboard({
                             <p className="text-[#5c3f42] tabular-nums">
                               Fatura {nextInvoice.invoice_number} · Vencimento: {nextInvoice.due_date}
                             </p>
-                            <div className="flex items-center justify-between pt-2">
-                              <span
-                                className={`text-xs font-bold ${
-                                  nextInvoice.status === 'Liquidado' ? 'text-emerald-700' : 'text-amber-700'
-                                }`}
-                              >
-                                Estado: {nextInvoice.status}
-                              </span>
+                            <div className="flex items-center justify-between gap-2 flex-wrap pt-2">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span
+                                  className={`text-xs font-bold ${
+                                    nextInvoice.status === 'Liquidado' ? 'text-emerald-700' : 'text-amber-700'
+                                  }`}
+                                >
+                                  Estado: {nextInvoice.status}
+                                </span>
+                                <FactPlusStatusBadge record={nextInvoice} compact />
+                              </div>
                               {nextInvoice.status !== 'Liquidado' && (
                                 <button
                                   type="button"
@@ -1133,27 +1783,172 @@ export default function GuardianSchoolDashboard({
                         Propinas & Faturação Escolar (Kz)
                       </h3>
                       <p className="text-xs text-[#5c3f42]">
-                        Consulte faturas emitidas pela Secretaria, liquide pendentes e imprima recibos
+                        Consulte faturas emitidas pela Secretaria, liquide pendentes e imprima recibos fiscais AGT
                       </p>
                     </div>
                   </div>
 
+                  {/* Barra de Notificações Push Instantâneas */}
+                  <div className="bg-white rounded-2xl border border-[#eee0d6] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
+                    <div className="flex items-start gap-3">
+                      <div
+                        className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                          pushSubscribed
+                            ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                            : pushPermission === 'denied'
+                            ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                            : 'bg-sky-50 text-[#00a6c0] border border-sky-200'
+                        }`}
+                      >
+                        {pushSubscribed ? (
+                          <BellRing className="w-4 h-4" />
+                        ) : pushPermission === 'denied' ? (
+                          <BellOff className="w-4 h-4" />
+                        ) : (
+                          <Bell className="w-4 h-4" />
+                        )}
+                      </div>
+                      <div className="space-y-0.5">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <h4 className="text-xs font-extrabold text-[#211a14] font-['Quicksand']">
+                            {pushSubscribed
+                              ? 'Notificações Push Instantâneas Ativas'
+                              : pushPermission === 'denied'
+                              ? 'Notificações Push Bloqueadas no Navegador'
+                              : pushPermission === 'unsupported'
+                              ? 'Alertas em Tempo Real no Portal Ativos'
+                              : 'Ative Alertas Push de Faturação'}
+                          </h4>
+                          <span
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                              sseConnected
+                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                : 'bg-amber-50 text-amber-800 border border-amber-200'
+                            }`}
+                          >
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full ${
+                                sseConnected ? 'bg-emerald-500' : 'bg-amber-500'
+                              }`}
+                            />
+                            {sseConnected ? 'Canal direto ativo' : 'A sincronizar...'}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[#5c3f42]">
+                          {pushSubscribed
+                            ? 'Receberá avisos neste dispositivo assim que uma nova fatura for emitida, liquidada ou validada na FactPlus.'
+                            : pushPermission === 'denied'
+                            ? 'Permita notificações nas definições deste site para receber alertas mesmo com o portal fechado.'
+                            : pushPermission === 'unsupported'
+                            ? 'Com o portal aberto, recebe atualizações instantâneas sempre que uma fatura for emitida ou alterada.'
+                            : 'Seja avisado instantaneamente neste dispositivo quando a Secretaria emitir ou atualizar uma fatura.'}
+                        </p>
+                      </div>
+                    </div>
+
+                    {pushPermission !== 'unsupported' && pushPermission !== 'denied' && (
+                      <div className="shrink-0">
+                        {pushSubscribed ? (
+                          <button
+                            type="button"
+                            disabled={pushBusy}
+                            onClick={handleDisablePush}
+                            className="px-3.5 py-2 rounded-xl bg-[#faebe1] hover:bg-[#eee0d6] text-[#5c3f42] text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+                          >
+                            <BellOff className="w-3.5 h-3.5" />
+                            <span>{pushBusy ? 'A atualizar...' : 'Desativar Push'}</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={pushBusy}
+                            onClick={handleEnablePush}
+                            className="px-3.5 py-2 rounded-xl bg-[#00a6c0] hover:bg-sky-700 text-white text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+                          >
+                            <BellRing className="w-3.5 h-3.5" />
+                            <span>{pushBusy ? 'A ativar...' : 'Ativar Notificações Push'}</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Resumo da Conta do Encarregado */}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="bg-white rounded-2xl border border-[#eee0d6] p-4 shadow-xs">
+                      <span className="text-[11px] font-bold text-[#8c6b6d] block">Total Pago</span>
+                      <span className="text-lg font-extrabold text-emerald-700 tabular-nums block mt-0.5">
+                        {formatCurrencyKz(
+                          financialRecords
+                            .filter((f) => f.status === 'Liquidado')
+                            .reduce((s, f) => s + Number(f.amount || 0), 0)
+                        )}
+                      </span>
+                      <span className="text-[11px] text-[#5c3f42]">
+                        {financialRecords.filter((f) => f.status === 'Liquidado').length} fatura(s) liquidada(s)
+                      </span>
+                    </div>
+
+                    <div className="bg-white rounded-2xl border border-[#eee0d6] p-4 shadow-xs">
+                      <span className="text-[11px] font-bold text-[#8c6b6d] block">Saldo Por Liquidar</span>
+                      <span
+                        className={`text-lg font-extrabold tabular-nums block mt-0.5 ${
+                          pendingFinancial.length > 0 ? 'text-amber-700' : 'text-emerald-700'
+                        }`}
+                      >
+                        {formatCurrencyKz(pendingFinancial.reduce((s, f) => s + Number(f.amount || 0), 0))}
+                      </span>
+                      <span className="text-[11px] text-[#5c3f42]">
+                        {pendingFinancial.length > 0
+                          ? `${pendingFinancial.length} pagamento(s) pendente(s)`
+                          : 'Todas as propinas regularizadas'}
+                      </span>
+                    </div>
+
+                    <div className="bg-[#fff8f5] rounded-2xl border border-[#eee0d6] p-4 shadow-xs">
+                      <span className="text-[11px] font-bold text-[#8c6b6d] block">Coordenadas Bancárias (BAI)</span>
+                      <span className="text-xs font-extrabold text-[#211a14] font-mono block mt-1 break-all">
+                        AO06.0040.0000.9182.7364.1018.4
+                      </span>
+                      <span className="text-[11px] text-[#5c3f42] block mt-0.5">
+                        Titular: Jardim Escola da Mayelin • NIF 5417208910
+                      </span>
+                    </div>
+                  </div>
+
                   <div className="bg-white rounded-2xl border border-[#eee0d6] overflow-hidden shadow-xs">
-                    <div className="p-4 bg-[#fff8f5] border-b border-[#eee0d6] flex items-center justify-between">
+                    <div className="p-4 bg-[#fff8f5] border-b border-[#eee0d6] flex flex-wrap items-center justify-between gap-2">
                       <h4 className="font-bold text-sm text-[#211a14]">
                         Histórico de Mensalidades & Faturas ({financialRecords.length})
                       </h4>
-                      <span
-                        className={`text-xs font-bold px-2.5 py-0.5 rounded-full ${
-                          pendingFinancial.length > 0
-                            ? 'bg-amber-100 text-amber-800'
-                            : 'bg-emerald-50 text-emerald-700'
-                        }`}
-                      >
-                        {pendingFinancial.length > 0
-                          ? `${pendingFinancial.length} Pendente(s)`
-                          : 'Situação Regularizada'}
-                      </span>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        {financialRecords.some(
+                          (item) => getFactPlusBadgeMeta(item).variant === 'certified'
+                        ) && (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-sky-50 text-sky-900 border border-sky-200">
+                            <ShieldCheck className="w-3.5 h-3.5 text-[#00a6c0]" />
+                            <span>
+                              {
+                                financialRecords.filter(
+                                  (item) => getFactPlusBadgeMeta(item).variant === 'certified'
+                                ).length
+                              }{' '}
+                              Validada(s) FactPlus
+                            </span>
+                          </span>
+                        )}
+                        <span
+                          className={`text-xs font-bold px-2.5 py-0.5 rounded-full ${
+                            pendingFinancial.length > 0
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-emerald-50 text-emerald-700'
+                          }`}
+                        >
+                          {pendingFinancial.length > 0
+                            ? `${pendingFinancial.length} Pendente(s)`
+                            : 'Situação Regularizada'}
+                        </span>
+                      </div>
                     </div>
 
                     {financialRecords.length > 0 ? (
@@ -1161,20 +1956,34 @@ export default function GuardianSchoolDashboard({
                         <table className="w-full text-left text-xs">
                           <thead className="bg-[#fff8f5] border-b border-[#eee0d6] text-[#5c3f42] font-bold uppercase text-[10px] tracking-wider">
                             <tr>
-                              <th className="p-3.5">Fatura</th>
+                              <th className="p-3.5">Fatura / AGT</th>
                               <th className="p-3.5">Educando / Descrição</th>
                               <th className="p-3.5">Valor (Kz)</th>
                               <th className="p-3.5">Método</th>
                               <th className="p-3.5">Vencimento / Data</th>
-                              <th className="p-3.5">Estado</th>
-                              <th className="p-3.5 text-right">Ação</th>
+                              <th className="p-3.5">Estado & FactPlus</th>
+                              <th className="p-3.5 text-right">Ações</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-[#eee0d6]">
-                            {financialRecords.map((item) => (
+                            {financialRecords.map((item) => {
+                              const isElectronicDoc = getInvoiceDocTypeCode(item.invoice_number) === 'FE';
+                              return (
                               <tr key={item.id} className="hover:bg-[#fff1e7]/70 transition-colors">
                                 <td className="p-3.5 font-bold font-mono text-[#211a14]">
-                                  {item.invoice_number}
+                                  <div className="flex items-center gap-1.5">
+                                    <span>{item.invoice_number}</span>
+                                    {isElectronicDoc && (
+                                      <span className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-900 font-extrabold text-[9px] uppercase tracking-wide">
+                                        FE
+                                      </span>
+                                    )}
+                                  </div>
+                                  {item.factplus_reference && (
+                                    <span className="text-[10px] text-[#00a6c0] font-bold block mt-0.5">
+                                      Ref. FactPlus: {item.factplus_reference}
+                                    </span>
+                                  )}
                                 </td>
                                 <td className="p-3.5 text-[#5c3f42]">
                                   <span className="font-bold text-[#211a14] block">
@@ -1189,9 +1998,9 @@ export default function GuardianSchoolDashboard({
                                 <td className="p-3.5 text-[#5c3f42]">
                                   {item.paid_date ? `Pago em ${item.paid_date}` : `Vence ${item.due_date}`}
                                 </td>
-                                <td className="p-3.5">
+                                <td className="p-3.5 space-y-1">
                                   <span
-                                    className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                                    className={`px-2 py-0.5 rounded-full text-[11px] font-bold inline-block ${
                                       item.status === 'Liquidado'
                                         ? 'bg-emerald-100 text-emerald-800'
                                         : item.status === 'Aviso Enviado'
@@ -1201,18 +2010,12 @@ export default function GuardianSchoolDashboard({
                                   >
                                     {item.status}
                                   </span>
+                                  <div>
+                                    <FactPlusStatusBadge record={item} compact />
+                                  </div>
                                 </td>
-                                <td className="p-3.5 text-right">
-                                  {item.status === 'Liquidado' ? (
-                                    <button
-                                      type="button"
-                                      onClick={() => setReceiptPreviewRecord(item)}
-                                      className="px-2.5 py-1 bg-amber-50 hover:bg-amber-100 text-[#8c4f00] font-bold rounded-lg transition-colors inline-flex items-center gap-1 cursor-pointer"
-                                    >
-                                      <Printer className="w-3 h-3" />
-                                      <span>Recibo</span>
-                                    </button>
-                                  ) : (
+                                <td className="p-3.5 text-right space-x-1.5 whitespace-nowrap">
+                                  {item.status !== 'Liquidado' && (
                                     <button
                                       type="button"
                                       onClick={() => setPayModalRecord(item)}
@@ -1222,9 +2025,18 @@ export default function GuardianSchoolDashboard({
                                       <span>Liquidar</span>
                                     </button>
                                   )}
+                                  <button
+                                    type="button"
+                                    onClick={() => setReceiptPreviewRecord(item)}
+                                    className="px-2.5 py-1 bg-amber-50 hover:bg-amber-100 text-[#8c4f00] font-bold rounded-lg transition-colors inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Printer className="w-3 h-3" />
+                                    <span>{item.status === 'Liquidado' ? 'Recibo' : 'Ver Fatura'}</span>
+                                  </button>
                                 </td>
                               </tr>
-                            ))}
+                              );
+                            })}
                           </tbody>
                         </table>
                       </div>
@@ -1913,44 +2725,104 @@ export default function GuardianSchoolDashboard({
       )}
 
       {/* ========================================================================= */}
-      {/* MODAL: RECIBO OFICIAL                                                     */}
+      {/* MODAL: FATURA / RECIBO OFICIAL (AGT)                                      */}
       {/* ========================================================================= */}
       {receiptPreviewRecord && (
         <div
           role="dialog"
           aria-modal="true"
           aria-labelledby="rec-modal-title"
-          className="fixed inset-0 z-60 bg-black/60 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4"
+          className="fixed inset-0 z-60 bg-black/60 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto"
         >
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl border border-[#eee0d6]">
-            <div className="flex items-center justify-between pb-3 border-b border-[#eee0d6]">
-              <h3 id="rec-modal-title" className="font-bold text-sm text-[#211a14] font-['Quicksand']">
-                Recibo de Pagamento
-              </h3>
+          <div className="print-receipt-sheet bg-white rounded-3xl max-w-xl w-full p-6 space-y-4 shadow-2xl border border-[#eee0d6]">
+            <div className="flex items-start justify-between pb-3 border-b border-[#eee0d6]">
+              <div>
+                <p className="text-[10px] font-extrabold uppercase tracking-wider text-[#ed145b]">
+                  Jardim Escola da Mayelin • NIF 5417208910
+                </p>
+                <h3 id="rec-modal-title" className="font-bold text-base text-[#211a14] font-['Quicksand'] mt-0.5">
+                  {getInvoiceDocTypeLabel(receiptPreviewRecord.invoice_number)} ({receiptPreviewRecord.invoice_number})
+                </h3>
+                <p className="text-[11px] text-[#5c3f42]">Luanda, Angola • Secretaria & Tesouraria Escolar</p>
+              </div>
               <button
                 type="button"
                 onClick={() => setReceiptPreviewRecord(null)}
-                className="p-1 rounded-lg text-[#8c6b6d] hover:text-[#5c3f42] cursor-pointer"
+                className="p-1 rounded-lg text-[#8c6b6d] hover:text-[#5c3f42] cursor-pointer print-hide"
                 aria-label="Fechar"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="bg-[#fff8f5] p-4 rounded-2xl border border-[#eee0d6] text-xs space-y-1.5">
-              <p className="font-bold text-[#211a14] font-mono">{receiptPreviewRecord.invoice_number}</p>
-              <p className="text-[#5c3f42]">{receiptPreviewRecord.description}</p>
-              <p className="text-[#5c3f42]">Educando: {receiptPreviewRecord.student_name}</p>
-              <p className="text-[#211a14] font-bold">
-                Valor: {formatCurrencyKz(receiptPreviewRecord.amount)}
-              </p>
-              <p className="text-emerald-700 font-semibold">
-                Liquidado via {receiptPreviewRecord.payment_method}
-                {receiptPreviewRecord.paid_date ? ` em ${receiptPreviewRecord.paid_date}` : ''}
-              </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-[#fff8f5] p-4 rounded-2xl border border-[#eee0d6] text-xs">
+              <div className="space-y-1">
+                <span className="text-[10px] font-bold uppercase text-[#8c6b6d] block">Encarregado / Cliente</span>
+                <p className="font-bold text-[#211a14]">{receiptPreviewRecord.guardian_name}</p>
+                <p className="text-[#5c3f42] font-mono">NIF: {receiptPreviewRecord.nif}</p>
+                <p className="text-[#5c3f42]">
+                  Educando: <strong className="text-[#211a14]">{receiptPreviewRecord.student_name}</strong> ({receiptPreviewRecord.class_group})
+                </p>
+              </div>
+
+              <div className="space-y-1 sm:text-right">
+                <span className="text-[10px] font-bold uppercase text-[#8c6b6d] block">Detalhes</span>
+                <p className="text-[#5c3f42]">
+                  Vencimento: <strong className="text-[#211a14]">{receiptPreviewRecord.due_date}</strong>
+                </p>
+                <p className="text-[#5c3f42]">
+                  Método: <strong className="text-[#211a14]">{receiptPreviewRecord.payment_method}</strong>
+                </p>
+                {receiptPreviewRecord.paid_date ? (
+                  <p className="text-emerald-700 font-bold">Liquidado em: {receiptPreviewRecord.paid_date}</p>
+                ) : (
+                  <p className="text-amber-700 font-bold">Estado: {receiptPreviewRecord.status}</p>
+                )}
+                <div className="flex sm:justify-end pt-1">
+                  <FactPlusStatusBadge record={receiptPreviewRecord} />
+                </div>
+                {receiptPreviewRecord.factplus_reference && (
+                  <p className="text-[#00a6c0] font-mono font-bold">
+                    Ref. FactPlus: {receiptPreviewRecord.factplus_reference}
+                  </p>
+                )}
+              </div>
             </div>
 
-            <div className="flex justify-end gap-2 pt-2">
+            <div className="rounded-2xl border border-[#eee0d6] overflow-hidden text-xs">
+              <table className="w-full text-left">
+                <thead className="bg-[#faebe1]/70 text-[#5c3f42] text-[10px] uppercase font-bold">
+                  <tr>
+                    <th className="p-3">Descrição</th>
+                    <th className="p-3 text-center">IVA</th>
+                    <th className="p-3 text-right">Total (Kz)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr className="border-t border-[#eee0d6]">
+                    <td className="p-3 font-semibold text-[#211a14]">{receiptPreviewRecord.description}</td>
+                    <td className="p-3 text-center text-[#5c3f42]">Isento (M10)</td>
+                    <td className="p-3 text-right font-bold text-[#211a14] tabular-nums">
+                      {formatCurrencyKz(receiptPreviewRecord.amount)}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2 border-t border-[#eee0d6]">
+              <p className="text-[11px] text-[#5c3f42]">
+                Isento de IVA nos termos da alínea a) do n.º 1 do art.º 12.º do CIVA (Ensino — Regime M10).
+              </p>
+              <div className="sm:text-right shrink-0">
+                <span className="text-[10px] font-bold uppercase text-[#8c6b6d] block">Total</span>
+                <span className="text-lg font-extrabold text-emerald-700 tabular-nums">
+                  {formatCurrencyKz(receiptPreviewRecord.amount)}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 print-hide">
               <button
                 type="button"
                 onClick={() => setReceiptPreviewRecord(null)}
@@ -1962,12 +2834,11 @@ export default function GuardianSchoolDashboard({
                 type="button"
                 onClick={() => {
                   window.print();
-                  setReceiptPreviewRecord(null);
                 }}
                 className="px-4 py-2 bg-[#211a14] text-white rounded-xl font-bold text-xs hover:bg-[#382b22] flex items-center gap-1.5 cursor-pointer"
               >
                 <Printer className="w-3.5 h-3.5" />
-                <span>Imprimir / PDF</span>
+                <span>Imprimir / Guardar PDF</span>
               </button>
             </div>
           </div>

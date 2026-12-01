@@ -33,12 +33,30 @@ export interface FiscalValidationCheck {
   detail: string;
 }
 
+export const AGT_EXEMPTION_REASONS: Record<string, string> = {
+  M10: 'Isento nos termos da alínea a) do n.º 1 do art.º 12.º do CIVA (Ensino)',
+  M11: 'Isento nos termos da alínea b) do n.º 1 do art.º 12.º do CIVA (Assistência)',
+  M02: 'Transmissão de bens e serviços não sujeita',
+  M00: 'Regime Simplificado / Não Sujeição IVA'
+};
+
 export interface LocalFiscalValidationResult {
   valid: boolean;
   checks: FiscalValidationCheck[];
   normalizedIssueDate: string;
   normalizedDueDate: string;
   cleanNif: string;
+  taxRate: number;
+  exemptionCode: string;
+  currency: 'AOA' | 'USD' | 'EUR';
+  exchangeRate: number;
+  quantity: number;
+  unitPrice: number;
+  retentionRate: number;
+  clientCity: string;
+  clientAddress: string;
+  itemCode: string;
+  observation: string;
 }
 
 export interface FinancialRecordInput {
@@ -55,6 +73,19 @@ export interface FinancialRecordInput {
   due_date: string;
   created_at?: string;
   factplus_reference?: string | null;
+  tax_rate?: number | null;
+  tax_exemption_code?: string | null;
+  currency?: string | null;
+  exchange_rate?: number | null;
+  client_address?: string | null;
+  client_city?: string | null;
+  client_email?: string | null;
+  item_code?: string | null;
+  quantity?: number | null;
+  unit_price?: number | null;
+  retention_rate?: number | null;
+  factplus_doc_type?: string | null;
+  factplus_observation?: string | null;
 }
 
 function isPrivateOrLoopbackHost(hostname: string): boolean {
@@ -152,11 +183,44 @@ export function runLocalFiscalValidation(record: FinancialRecordInput): LocalFis
   const cleanNif = String(record.nif || '').replace(/\s+/g, '');
   const nifValid = /^(999999999|\d{9,10})$/.test(cleanNif);
   const numericAmount = Number(record.amount);
-  const amountValid = Number.isFinite(numericAmount) && numericAmount > 0;
+  const quantity = Number.isFinite(Number(record.quantity)) && Number(record.quantity) > 0 ? Number(record.quantity) : 1;
+  const taxRate = Number.isFinite(Number(record.tax_rate)) && [0, 5, 7, 14].includes(Number(record.tax_rate))
+    ? Number(record.tax_rate)
+    : 0;
+  const rawExemption = String(record.tax_exemption_code || 'M10').trim().toUpperCase();
+  const exemptionCode = taxRate === 0 ? (AGT_EXEMPTION_REASONS[rawExemption] ? rawExemption : 'M10') : '';
+  const rawCurrency = String(record.currency || 'AOA').trim().toUpperCase();
+  const currency: 'AOA' | 'USD' | 'EUR' = rawCurrency === 'USD' || rawCurrency === 'EUR' ? rawCurrency : 'AOA';
+  const exchangeRate =
+    currency === 'AOA'
+      ? 0
+      : Number.isFinite(Number(record.exchange_rate)) && Number(record.exchange_rate) > 0
+      ? Number(record.exchange_rate)
+      : 0;
+  const rawUnitPrice =
+    Number.isFinite(Number(record.unit_price)) && Number(record.unit_price) > 0
+      ? Number(record.unit_price)
+      : Number.isFinite(numericAmount) && numericAmount > 0
+      ? Number((numericAmount / (quantity * (1 + taxRate / 100))).toFixed(2))
+      : 0;
+  const retentionRate =
+    Number.isFinite(Number(record.retention_rate)) && Number(record.retention_rate) > 0
+      ? Number(record.retention_rate)
+      : 0;
+  const clientCity = (record.client_city || 'Luanda').trim() || 'Luanda';
+  const clientAddress = (record.client_address || 'Luanda, Angola').trim() || 'Luanda, Angola';
+  const itemCode = (record.item_code || record.invoice_number || 'PROP-EDU').trim();
+  const observation =
+    (record.factplus_observation || '').trim() ||
+    `Criança: ${record.student_name} (${record.class_group}) • Método: ${record.payment_method}`;
+
+  const amountValid = Number.isFinite(numericAmount) && numericAmount > 0 && rawUnitPrice > 0;
   const guardianValid = Boolean(record.guardian_name && record.guardian_name.trim().length >= 2);
+  const addressValid = clientAddress.length >= 3 && clientCity.length >= 2;
   const descriptionValid = Boolean(record.description && record.description.trim().length >= 3);
   const invoiceNumValid = Boolean(record.invoice_number && record.invoice_number.trim().length >= 3);
   const datesValid = /^\d{4}-\d{2}-\d{2}$/.test(issueDate) && /^\d{4}-\d{2}-\d{2}$/.test(dueDate);
+  const taxValid = taxRate > 0 || Boolean(AGT_EXEMPTION_REASONS[exemptionCode]);
 
   const checks: FiscalValidationCheck[] = [
     {
@@ -170,32 +234,35 @@ export function runLocalFiscalValidation(record: FinancialRecordInput): LocalFis
         : `NIF "${cleanNif || 'vazio'}" deve conter 9 a 10 dígitos ou 999999999.`
     },
     {
+      key: 'client',
+      label: 'Titular & Morada Fiscal (AGT)',
+      passed: guardianValid && addressValid,
+      detail: guardianValid
+        ? `${record.guardian_name.trim()} • ${clientAddress}, ${clientCity}`
+        : 'Nome e morada do adquirente obrigatórios.'
+    },
+    {
       key: 'amount',
-      label: 'Montante em Kwanza (AOA)',
+      label: `Montante & Moeda (${currency})`,
       passed: amountValid,
       detail: amountValid
-        ? `AOA ${numericAmount.toLocaleString('pt-PT', { minimumFractionDigits: 2 })}`
+        ? `${currency} ${numericAmount.toLocaleString('pt-PT', { minimumFractionDigits: 2 })} (${quantity} × ${rawUnitPrice.toLocaleString('pt-PT', { minimumFractionDigits: 2 })})`
         : 'O montante da fatura deve ser superior a zero.'
     },
     {
-      key: 'client',
-      label: 'Titular / Encarregado',
-      passed: guardianValid,
-      detail: guardianValid ? record.guardian_name.trim() : 'Nome do encarregado obrigatório.'
-    },
-    {
-      key: 'description',
-      label: 'Descrição do Serviço Educativo',
-      passed: descriptionValid,
-      detail: descriptionValid
-        ? `${record.description.trim()} (Isenção IVA M10)`
-        : 'Descrição do item obrigatória.'
+      key: 'tax',
+      label: 'Regime de IVA & Isenção AGT',
+      passed: descriptionValid && taxValid,
+      detail:
+        taxRate === 0
+          ? `${record.description.trim()} • IVA 0% (${exemptionCode})`
+          : `${record.description.trim()} • IVA ${taxRate}%${retentionRate > 0 ? ` • Retenção ${retentionRate}%` : ''}`
     },
     {
       key: 'dates',
-      label: 'Datas de Emissão & Vencimento',
+      label: 'Série, Emissão & Vencimento',
       passed: datesValid && invoiceNumValid,
-      detail: `Emissão ${issueDate} • Vencimento ${dueDate}`
+      detail: `${record.invoice_number} • Emissão ${issueDate} • Vencimento ${dueDate}`
     }
   ];
 
@@ -204,7 +271,18 @@ export function runLocalFiscalValidation(record: FinancialRecordInput): LocalFis
     checks,
     normalizedIssueDate: issueDate,
     normalizedDueDate: dueDate,
-    cleanNif: nifValid ? cleanNif : '999999999'
+    cleanNif: nifValid ? cleanNif : '999999999',
+    taxRate,
+    exemptionCode,
+    currency,
+    exchangeRate,
+    quantity,
+    unitPrice: rawUnitPrice,
+    retentionRate,
+    clientCity,
+    clientAddress,
+    itemCode,
+    observation
   };
 }
 
@@ -281,6 +359,17 @@ export async function createFactPlusDocument(
   message: string;
   raw: FactPlusApiRawResponse;
 }> {
+  const clientPayload: Record<string, string> = {
+    name: record.guardian_name.trim(),
+    nif: validation.cleanNif,
+    city: validation.clientCity,
+    address: validation.clientAddress,
+    country: 'Angola'
+  };
+  if (record.client_email && record.client_email.trim()) {
+    clientPayload.email = record.client_email.trim();
+  }
+
   const payload = {
     apicall: 'CREATE',
     document: {
@@ -288,28 +377,22 @@ export async function createFactPlusDocument(
       date: validation.normalizedIssueDate,
       duedate: validation.normalizedDueDate,
       vref: record.invoice_number,
-      currency: 'AOA',
-      exchange_rate: '0',
-      observation: `Criança: ${record.student_name} (${record.class_group}) • Método: ${record.payment_method}`,
-      retention: '0'
+      currency: validation.currency,
+      exchange_rate: String(validation.exchangeRate),
+      observation: validation.observation,
+      retention: String(validation.retentionRate)
     },
-    client: {
-      name: record.guardian_name.trim(),
-      nif: validation.cleanNif,
-      city: 'Luanda',
-      address: 'Luanda, Angola',
-      country: 'Angola'
-    },
+    client: clientPayload,
     items: [
       {
-        itemcode: record.invoice_number,
+        itemcode: validation.itemCode,
         description: `${record.description || 'Mensalidade Escolar'} - ${record.student_name}`,
-        price: String(Number(record.amount)),
-        quantity: '1',
-        tax: '0',
+        price: String(validation.unitPrice),
+        quantity: String(validation.quantity),
+        tax: String(validation.taxRate),
         discount: '0',
-        exemption_code: 'M10',
-        retention: '0'
+        exemption_code: validation.taxRate === 0 ? validation.exemptionCode : '',
+        retention: String(validation.retentionRate)
       }
     ]
   };

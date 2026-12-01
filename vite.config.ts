@@ -11,7 +11,7 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: ['favicon.ico', 'robots.txt', 'icons/*.png'],
+        includeAssets: ['favicon.ico', 'robots.txt', 'push-sw.js', 'icons/*.png'],
         manifest: {
           name: 'Jardim Escola da Mayelin - Portal',
           short_name: 'Mayelin Portal',
@@ -41,6 +41,7 @@ export default defineConfig(() => {
           ]
         },
         workbox: {
+          importScripts: ['/push-sw.js'],
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2,woff,ttf}'],
           navigateFallbackDenylist: [/^\/api\//],
           runtimeCaching: [
