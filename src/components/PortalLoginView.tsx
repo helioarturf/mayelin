@@ -55,6 +55,15 @@ export default function PortalLoginView({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [forgotPasswordModal, setForgotPasswordModal] = useState(false);
 
+  // Forced password update on first login with provisional/default password
+  const [pendingPasswordChange, setPendingPasswordChange] = useState<{
+    token: string;
+    user: AuthUser;
+  } | null>(null);
+  const [newPasswordInput, setNewPasswordInput] = useState('');
+  const [confirmNewPasswordInput, setConfirmNewPasswordInput] = useState('');
+  const [showNewPassword, setShowNewPassword] = useState(false);
+
   const checkDatabaseStatus = useCallback(async () => {
     setCheckingStatus(true);
     setStatusError(null);
@@ -87,9 +96,54 @@ export default function PortalLoginView({
         identifier: emailInput.trim(),
         password: passwordInput
       });
+      if (res.requiresPasswordChange || res.user.mustChangePassword) {
+        setPendingPasswordChange({ token: res.token, user: res.user });
+        setNewPasswordInput('');
+        setConfirmNewPasswordInput('');
+        setErrorMessage(null);
+        return;
+      }
       onLoginSuccess(res.user, res.token);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Falha na autenticação.');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleFirstLoginPasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingPasswordChange) return;
+    setErrorMessage(null);
+
+    if (newPasswordInput.length < 8) {
+      setErrorMessage('A nova palavra-passe deve ter pelo menos 8 caracteres.');
+      return;
+    }
+    if (newPasswordInput !== confirmNewPasswordInput) {
+      setErrorMessage('As duas palavras-passe não coincidem.');
+      return;
+    }
+    if (newPasswordInput === passwordInput) {
+      setErrorMessage('A nova palavra-passe deve ser diferente da palavra-passe padrão de primeiro acesso.');
+      return;
+    }
+
+    setIsLoading(true);
+    try {
+      const res = await portalApi.completeFirstLoginPassword(pendingPasswordChange.token, {
+        currentPassword: passwordInput,
+        newPassword: newPasswordInput
+      });
+      setPasswordInput('');
+      setNewPasswordInput('');
+      setConfirmNewPasswordInput('');
+      setPendingPasswordChange(null);
+      onLoginSuccess(res.user, res.token);
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Não foi possível atualizar a palavra-passe.'
+      );
     } finally {
       setIsLoading(false);
     }
@@ -193,14 +247,24 @@ export default function PortalLoginView({
               </p>
             </div>
 
-            <div className="space-y-3 pt-1 text-left max-w-md mx-auto lg:mx-0">
+            <div className="space-y-2.5 pt-1 text-left max-w-md mx-auto lg:mx-0">
               <div className="p-3.5 rounded-2xl bg-white border border-[#eee0d6] shadow-2xs flex items-start gap-3 hover:border-pink-300 transition-all">
                 <div className="w-9 h-9 rounded-xl bg-pink-100 text-[#ed145b] flex items-center justify-center shrink-0 mt-0.5">
                   <Building2 className="w-4 h-4" />
                 </div>
                 <div>
-                  <h2 className="text-xs font-bold text-[#211a14]">Administração e Gestão Escolar</h2>
-                  <p className="text-[11px] text-[#5c3f42]">Lotação das salas, matrículas, equipas e faturação em Kwanza (Kz).</p>
+                  <h2 className="text-xs font-bold text-[#211a14]">Direcção Geral & Finanças</h2>
+                  <p className="text-[11px] text-[#5c3f42]">Faturação em Kwanza (Kz), despesas, acessos, visitas e portaria.</p>
+                </div>
+              </div>
+
+              <div className="p-3.5 rounded-2xl bg-white border border-[#eee0d6] shadow-2xs flex items-start gap-3 hover:border-cyan-300 transition-all">
+                <div className="w-9 h-9 rounded-xl bg-cyan-100 text-cyan-800 flex items-center justify-center shrink-0 mt-0.5">
+                  <ShieldCheck className="w-4 h-4" />
+                </div>
+                <div>
+                  <h2 className="text-xs font-bold text-[#211a14]">Direcção Pedagógica</h2>
+                  <p className="text-[11px] text-[#5c3f42]">Turmas, supervisão das educadoras, planos curriculares e SPO.</p>
                 </div>
               </div>
 
@@ -282,17 +346,14 @@ export default function PortalLoginView({
 
                   <div className="p-4 rounded-2xl bg-[#fff8f5] border border-[#eee0d6] text-xs text-[#5c3f42] space-y-2.5 leading-relaxed">
                     <p>
-                      As credenciais do Supabase ainda não estão definidas no ambiente do servidor:
+                      A ligação à base de dados da instituição ainda não está configurada no servidor:
                     </p>
                     <ol className="list-decimal list-inside space-y-1.5 font-semibold text-[#211a14]">
                       <li>
-                        Abra as definições de ambiente (<strong>Settings → Secrets</strong>) e adicione{' '}
-                        <code className="bg-[#faebe1] px-1.5 py-0.5 rounded text-[#ed145b]">SUPABASE_URL</code> e{' '}
-                        <code className="bg-[#faebe1] px-1.5 py-0.5 rounded text-[#ed145b]">SUPABASE_SERVICE_ROLE_KEY</code>.
+                        Conclua a configuração das credenciais da base de dados nas definições do ambiente do servidor.
                       </li>
                       <li>
-                        No painel do seu projeto Supabase, abra o <strong>SQL Editor</strong> e execute o ficheiro{' '}
-                        <code className="bg-[#faebe1] px-1.5 py-0.5 rounded text-[#ed145b]">supabase/schema.sql</code>.
+                        No painel da base de dados, execute o esquema SQL do portal para criar as tabelas necessárias.
                       </li>
                       <li>
                         Clique em <strong>Verificar Ligação</strong> abaixo para criar o primeiro administrador da creche.
@@ -356,10 +417,10 @@ export default function PortalLoginView({
                         Primeiro Acesso • Configuração Inicial
                       </span>
                       <h2 className="text-base sm:text-lg font-extrabold font-['Quicksand'] text-[#211a14]">
-                        Criar Administrador da Direção
+                        Criar Administrador da Direcção Geral
                       </h2>
                       <p className="text-xs text-[#5c3f42]">
-                        A base de dados está pronta. Registe a primeira conta administrativa para depois cadastrar as Educadoras (Tias), famílias e crianças.
+                        A base de dados está pronta. Registe a conta inicial da Direcção Geral para depois criar a Direcção Pedagógica, as Educadoras (Tias) e as famílias.
                       </p>
                     </div>
                   </div>
@@ -460,6 +521,112 @@ export default function PortalLoginView({
                         </>
                       )}
                     </button>
+                  </form>
+                </div>
+              ) : pendingPasswordChange ? (
+                /* FIRST-LOGIN PROVISIONAL PASSWORD UPDATE */
+                <div className="space-y-4">
+                  <div className="flex items-start gap-3 pb-3 border-b border-[#eee0d6]">
+                    <div className="w-11 h-11 rounded-2xl bg-amber-100 text-amber-800 flex items-center justify-center shrink-0">
+                      <KeyRound className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-extrabold uppercase tracking-wider text-amber-800">
+                        Primeiro Acesso · Atualização Obrigatória
+                      </span>
+                      <h2 className="text-base sm:text-lg font-extrabold font-['Quicksand'] text-[#211a14]">
+                        Definir Nova Palavra-passe Pessoal
+                      </h2>
+                      <p className="text-xs text-[#5c3f42]">
+                        Olá, <strong>{pendingPasswordChange.user.name}</strong> ({pendingPasswordChange.user.title}). A palavra-passe padrão serve apenas para este primeiro acesso. Defina agora uma nova palavra-passe pessoal.
+                      </p>
+                    </div>
+                  </div>
+
+                  {errorMessage && (
+                    <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center gap-2">
+                      <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
+                      <span>{errorMessage}</span>
+                    </div>
+                  )}
+
+                  <form onSubmit={handleFirstLoginPasswordSubmit} className="space-y-3.5 text-xs">
+                    <div>
+                      <label htmlFor="first-login-new-password" className="block font-bold text-[#211a14] mb-1">
+                        Nova Palavra-passe Pessoal (mín. 8 caracteres) *
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="first-login-new-password"
+                          type={showNewPassword ? 'text' : 'password'}
+                          required
+                          minLength={8}
+                          autoComplete="new-password"
+                          value={newPasswordInput}
+                          onChange={(e) => setNewPasswordInput(e.target.value)}
+                          placeholder="••••••••••••"
+                          className="w-full pl-3.5 pr-10 py-3 rounded-xl bg-[#fff8f5] border border-[#eee0d6] text-[#211a14] focus:bg-white focus:border-[#00a6c0] focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowNewPassword((v) => !v)}
+                          className="absolute inset-y-0 right-0 pr-3 flex items-center text-[#8c6b6d] hover:text-[#211a14]"
+                          aria-label={showNewPassword ? 'Ocultar palavra-passe' : 'Mostrar palavra-passe'}
+                        >
+                          {showNewPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div>
+                      <label htmlFor="first-login-confirm-password" className="block font-bold text-[#211a14] mb-1">
+                        Confirmar Nova Palavra-passe *
+                      </label>
+                      <input
+                        id="first-login-confirm-password"
+                        type={showNewPassword ? 'text' : 'password'}
+                        required
+                        minLength={8}
+                        autoComplete="new-password"
+                        value={confirmNewPasswordInput}
+                        onChange={(e) => setConfirmNewPasswordInput(e.target.value)}
+                        placeholder="••••••••••••"
+                        className="w-full px-3.5 py-3 rounded-xl bg-[#fff8f5] border border-[#eee0d6] text-[#211a14] focus:bg-white focus:border-[#00a6c0] focus:outline-none"
+                      />
+                    </div>
+
+                    <div className="flex flex-col sm:flex-row gap-2 pt-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPendingPasswordChange(null);
+                          setPasswordInput('');
+                          setNewPasswordInput('');
+                          setConfirmNewPasswordInput('');
+                          setErrorMessage(null);
+                        }}
+                        className="px-4 py-3 rounded-2xl bg-[#faebe1] text-[#5c3f42] font-bold text-xs cursor-pointer"
+                      >
+                        Voltar
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={isLoading}
+                        className="flex-1 min-h-[46px] py-3 px-5 rounded-2xl bg-[#00a6c0] hover:bg-sky-700 text-white font-['Quicksand'] font-extrabold text-sm shadow-md flex items-center justify-center gap-2 transition-all disabled:opacity-60 cursor-pointer"
+                      >
+                        {isLoading ? (
+                          <>
+                            <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                            <span>A atualizar palavra-passe...</span>
+                          </>
+                        ) : (
+                          <>
+                            <ShieldCheck className="w-4 h-4" />
+                            <span>Atualizar Palavra-passe e Entrar</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
                   </form>
                 </div>
               ) : (

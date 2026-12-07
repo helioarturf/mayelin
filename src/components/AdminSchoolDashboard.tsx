@@ -40,7 +40,11 @@ import {
   History,
   Clock,
   Ban,
-  RotateCcw
+  RotateCcw,
+  Pencil,
+  KeyRound,
+  Copy,
+  Mail
 } from 'lucide-react';
 import { formatEducatorName } from '../utils/formatters';
 import {
@@ -52,7 +56,6 @@ import {
   getInvoiceDocTypeLabel
 } from '../utils/billingExport';
 import {
-  AdminVapidStatusResponse,
   AnnouncementAttachmentPayload,
   AuthUser,
   DbAnnouncement,
@@ -64,6 +67,7 @@ import {
   DbStudent,
   DbVisitAppointment,
   ExpenseCategory,
+  FactPlusImportCandidate,
   FactPlusStatusResponse,
   FactPlusValidationResponse,
   FactPlusVerifyReferenceResponse,
@@ -183,10 +187,8 @@ export default function AdminSchoolDashboard({
   const [expStatus, setExpStatus] = useState<'Pago' | 'Agendado' | 'Pendente'>('Pago');
   const [expNotes, setExpNotes] = useState('');
 
-  // FactPlus Validation States
+  // FactPlus Validation & Import States
   const [factPlusStatus, setFactPlusStatus] = useState<FactPlusStatusResponse | null>(null);
-  const [vapidStatus, setVapidStatus] = useState<AdminVapidStatusResponse | null>(null);
-  const [vapidBusy, setVapidBusy] = useState(false);
   const [validatingInvoiceId, setValidatingInvoiceId] = useState<string | null>(null);
   const [validationResultModal, setValidationResultModal] = useState<FactPlusValidationResponse | null>(null);
   const [verifyRefModalOpen, setVerifyRefModalOpen] = useState(false);
@@ -195,6 +197,27 @@ export default function AdminSchoolDashboard({
   const [verifyRefRecordId, setVerifyRefRecordId] = useState('');
   const [verifyingRef, setVerifyingRef] = useState(false);
   const [verifyRefResult, setVerifyRefResult] = useState<FactPlusVerifyReferenceResponse | null>(null);
+
+  const [importFactPlusModalOpen, setImportFactPlusModalOpen] = useState(false);
+  const [importTab, setImportTab] = useState<'online' | 'file'>('online');
+  const [importDocTypes, setImportDocTypes] = useState<Array<'factura' | 'factura-recibo' | 'proforma'>>([
+    'factura',
+    'factura-recibo',
+    'proforma'
+  ]);
+  const [importCandidates, setImportCandidates] = useState<FactPlusImportCandidate[]>([]);
+  const [importSelectedKeys, setImportSelectedKeys] = useState<Set<string>>(new Set());
+  const [importStudentOverrides, setImportStudentOverrides] = useState<Record<string, string>>({});
+  const [importSearch, setImportSearch] = useState('');
+  const [importNotifyParents, setImportNotifyParents] = useState(false);
+  const [importWarnings, setImportWarnings] = useState<string[]>([]);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [importLoading, setImportLoading] = useState(false);
+  const [importCommitting, setImportCommitting] = useState(false);
+  const [importFileName, setImportFileName] = useState<string | null>(null);
+  const [importSourceLabel, setImportSourceLabel] = useState<string | null>(null);
+  const [receiptSendEmail, setReceiptSendEmail] = useState('');
+  const [sendingReceiptEmail, setSendingReceiptEmail] = useState(false);
 
   // Form: New Classroom
   const [className, setClassName] = useState('');
@@ -215,9 +238,28 @@ export default function AdminSchoolDashboard({
   const [newStaffName, setNewStaffName] = useState('');
   const [newStaffEmail, setNewStaffEmail] = useState('');
   const [newStaffPassword, setNewStaffPassword] = useState('');
+  const [newStaffUseDefaultPassword, setNewStaffUseDefaultPassword] = useState(true);
+  const [newStaffRequireChange, setNewStaffRequireChange] = useState(true);
   const [newStaffNif, setNewStaffNif] = useState('');
   const [newStaffRole, setNewStaffRole] = useState<
-    'Educadora (Tia)' | 'Pais' | 'Portaria' | 'SPO' | 'Admin'
+    'Educadora (Tia)' | 'Pais' | 'Direcção Pedagógica' | 'Direcção Geral' | 'Portaria' | 'SPO'
+  >('Educadora (Tia)');
+
+  // Institutional Default First-Login Password (authenticated Direcção Geral only)
+  const [defaultStaffPassword, setDefaultStaffPassword] = useState<string>('');
+  const [defaultPasswordLockedByEnv, setDefaultPasswordLockedByEnv] = useState(false);
+  const [rotatingDefaultPassword, setRotatingDefaultPassword] = useState(false);
+
+  // Form: Edit Staff / User Account
+  const [editStaffTarget, setEditStaffTarget] = useState<DbStaffMember | null>(null);
+  const [editStaffName, setEditStaffName] = useState('');
+  const [editStaffEmail, setEditStaffEmail] = useState('');
+  const [editStaffPhone, setEditStaffPhone] = useState('');
+  const [editStaffNif, setEditStaffNif] = useState('');
+  const [editStaffPassword, setEditStaffPassword] = useState('');
+  const [editStaffResetDefault, setEditStaffResetDefault] = useState(false);
+  const [editStaffRole, setEditStaffRole] = useState<
+    'Educadora (Tia)' | 'Pais' | 'Direcção Pedagógica' | 'Direcção Geral' | 'Portaria' | 'SPO'
   >('Educadora (Tia)');
 
   // Form: New Invoice
@@ -277,10 +319,10 @@ export default function AdminSchoolDashboard({
     setLoading(true);
     setLoadError(null);
     try {
-      const [data, fpStatus, pushVapidStatus] = await Promise.all([
+      const [data, fpStatus, defaultPwdRes] = await Promise.all([
         portalApi.getAdminOverview(authToken),
         portalApi.getFactPlusStatus(authToken).catch(() => null),
-        portalApi.getAdminVapidStatus(authToken).catch(() => null)
+        portalApi.getDefaultStaffPassword(authToken).catch(() => null)
       ]);
       setClassesList(data.classrooms);
       setStudentsList(data.students);
@@ -294,8 +336,9 @@ export default function AdminSchoolDashboard({
       if (fpStatus) {
         setFactPlusStatus(fpStatus);
       }
-      if (pushVapidStatus) {
-        setVapidStatus(pushVapidStatus);
+      if (defaultPwdRes?.defaultPassword) {
+        setDefaultStaffPassword(defaultPwdRes.defaultPassword);
+        setDefaultPasswordLockedByEnv(Boolean(defaultPwdRes.lockedByEnv));
       }
 
       if (data.classrooms.length > 0 && !studentClassroom) {
@@ -313,29 +356,6 @@ export default function AdminSchoolDashboard({
   useEffect(() => {
     loadOverview();
   }, [loadOverview]);
-
-  const handleGenerateVapidKeys = async (rotate = false) => {
-    setVapidBusy(true);
-    try {
-      const res = await portalApi.generateAdminVapidKeys(authToken, rotate);
-      setVapidStatus(res);
-      showToast(
-        rotate
-          ? 'Novas chaves VAPID geradas e atualizadas na tabela portal_config.'
-          : res.created
-          ? 'Chaves VAPID geradas e guardadas na tabela portal_config do Supabase.'
-          : 'Chaves VAPID verificadas e ativas na tabela portal_config.'
-      );
-    } catch (err) {
-      showToast(
-        err instanceof Error
-          ? err.message
-          : 'Erro ao gerar chaves VAPID na tabela portal_config.'
-      );
-    } finally {
-      setVapidBusy(false);
-    }
-  };
 
   // Real Aggregated Metrics
   const metrics = useMemo(() => {
@@ -699,31 +719,136 @@ export default function AdminSchoolDashboard({
     }
   };
 
+  const handleRotateDefaultPassword = async () => {
+    setRotatingDefaultPassword(true);
+    try {
+      const res = await portalApi.rotateDefaultStaffPassword(authToken);
+      setDefaultStaffPassword(res.defaultPassword);
+      setDefaultPasswordLockedByEnv(Boolean(res.lockedByEnv));
+      showToast(
+        res.lockedByEnv
+          ? 'A palavra-passe padrão encontra-se definida na configuração do servidor.'
+          : `Nova palavra-passe padrão gerada: ${res.defaultPassword}`
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Erro ao atualizar palavra-passe padrão.');
+    } finally {
+      setRotatingDefaultPassword(false);
+    }
+  };
+
+  const handleCopyDefaultPassword = async () => {
+    if (!defaultStaffPassword) return;
+    try {
+      await navigator.clipboard.writeText(defaultStaffPassword);
+      showToast('Palavra-passe padrão copiada para a área de transferência.');
+    } catch {
+      showToast(`Palavra-passe padrão: ${defaultStaffPassword}`);
+    }
+  };
+
   const handleCreateStaff = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newStaffName.trim() || !newStaffEmail.trim() || newStaffPassword.length < 8) return;
+    if (!newStaffName.trim() || !newStaffEmail.trim()) return;
+    if (!newStaffUseDefaultPassword && newStaffPassword.length < 8) return;
     setSubmitting(true);
     try {
-      const { staff } = await portalApi.createStaff(authToken, {
+      const { staff, temporaryPassword } = await portalApi.createStaff(authToken, {
         name: newStaffName.trim(),
         email: newStaffEmail.trim(),
-        password: newStaffPassword,
+        password: newStaffUseDefaultPassword ? undefined : newStaffPassword,
+        useDefaultPassword: newStaffUseDefaultPassword,
+        requirePasswordChange: newStaffUseDefaultPassword ? true : newStaffRequireChange,
         accessRole: newStaffRole,
         nif: newStaffNif.trim() || undefined
       });
       setStaffList((prev) => [staff, ...prev]);
+      if (temporaryPassword) {
+        setDefaultStaffPassword(temporaryPassword);
+      }
       setNewStaffName('');
       setNewStaffEmail('');
       setNewStaffPassword('');
+      setNewStaffUseDefaultPassword(true);
+      setNewStaffRequireChange(true);
       setNewStaffNif('');
       setAddStaffModalOpen(false);
       showToast(
-        newStaffRole === 'Educadora (Tia)'
+        temporaryPassword
+          ? `Conta de ${staff.name} criada com a palavra-passe padrão (${temporaryPassword}). Será exigida nova senha no 1.º login.`
+          : newStaffRole === 'Educadora (Tia)'
           ? `Educadora cadastrada como "${staff.name}" com o prefixo "Tia"!`
           : `Conta de ${staff.name} criada no Supabase.`
       );
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Erro ao criar utilizador.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const deriveStaffAccessRole = (
+    staff: DbStaffMember
+  ): 'Educadora (Tia)' | 'Pais' | 'Direcção Pedagógica' | 'Direcção Geral' | 'Portaria' | 'SPO' => {
+    if (staff.role === 'educador') return 'Educadora (Tia)';
+    if (staff.role === 'pais') return 'Pais';
+    const meta = `${staff.access_level || ''} ${staff.department || ''} ${staff.title || ''}`.toLowerCase();
+    if (meta.includes('pedagóg') || meta.includes('pedagog') || meta.includes('coordena')) {
+      return 'Direcção Pedagógica';
+    }
+    if (meta.includes('portaria') || meta.includes('segurança')) {
+      return 'Portaria';
+    }
+    if (meta.includes('spo') || meta.includes('psicologia')) {
+      return 'SPO';
+    }
+    return 'Direcção Geral';
+  };
+
+  const handleOpenEditStaff = (staff: DbStaffMember) => {
+    setEditStaffTarget(staff);
+    setEditStaffName(staff.name);
+    setEditStaffEmail(staff.email);
+    setEditStaffPhone(staff.phone || '');
+    setEditStaffNif(staff.nif || '');
+    setEditStaffPassword('');
+    setEditStaffResetDefault(false);
+    setEditStaffRole(deriveStaffAccessRole(staff));
+  };
+
+  const handleUpdateStaff = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editStaffTarget || !editStaffName.trim() || !editStaffEmail.trim()) return;
+    if (!editStaffResetDefault && editStaffPassword.trim().length > 0 && editStaffPassword.trim().length < 8) {
+      showToast('A nova palavra-passe deve ter pelo menos 8 caracteres.');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const { staff: updated, temporaryPassword } = await portalApi.updateStaff(authToken, editStaffTarget.id, {
+        name: editStaffName.trim(),
+        email: editStaffEmail.trim(),
+        accessRole: editStaffRole,
+        nif: editStaffNif.trim(),
+        phone: editStaffPhone.trim(),
+        password: editStaffResetDefault ? undefined : editStaffPassword.trim() || undefined,
+        resetToDefaultPassword: editStaffResetDefault
+      });
+      setStaffList((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+      if (temporaryPassword) {
+        setDefaultStaffPassword(temporaryPassword);
+      }
+      setEditStaffTarget(null);
+      setEditStaffPassword('');
+      setEditStaffResetDefault(false);
+      showToast(
+        temporaryPassword
+          ? `${updated.name} reposto para a palavra-passe padrão (${temporaryPassword}). Atualizará no próximo login.`
+          : `Dados de ${updated.name} atualizados com sucesso.`
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Erro ao atualizar utilizador.');
     } finally {
       setSubmitting(false);
     }
@@ -1042,6 +1167,168 @@ export default function AdminSchoolDashboard({
     }
   };
 
+  const getImportCandidateKey = (doc: FactPlusImportCandidate, index: number): string =>
+    `${doc.invoiceNumber}::${doc.factplusReference || index}`;
+
+  const applyImportCandidates = (docs: FactPlusImportCandidate[]) => {
+    setImportCandidates(docs);
+    const nextSelected = new Set<string>();
+    const nextStudentMap: Record<string, string> = {};
+    docs.forEach((doc, idx) => {
+      const key = getImportCandidateKey(doc, idx);
+      if (!doc.alreadyExists) {
+        nextSelected.add(key);
+      }
+      if (doc.matchedStudentId) {
+        nextStudentMap[key] = doc.matchedStudentId;
+      }
+    });
+    setImportSelectedKeys(nextSelected);
+    setImportStudentOverrides(nextStudentMap);
+  };
+
+  const openImportFactPlusModal = () => {
+    setImportError(null);
+    setImportWarnings([]);
+    setImportCandidates([]);
+    setImportSelectedKeys(new Set());
+    setImportStudentOverrides({});
+    setImportSearch('');
+    setImportFileName(null);
+    setImportSourceLabel(null);
+    setImportTab(factPlusStatus?.configured ? 'online' : 'file');
+    setImportFactPlusModalOpen(true);
+  };
+
+  const handleFetchFactPlusOnline = async () => {
+    setImportLoading(true);
+    setImportError(null);
+    setImportWarnings([]);
+    try {
+      const res = await portalApi.fetchFactPlusDocuments(authToken, importDocTypes);
+      setImportWarnings(res.warnings || []);
+      if (!res.configured) {
+        setImportCandidates([]);
+        setImportSelectedKeys(new Set());
+        return;
+      }
+      setImportSourceLabel('Sincronização Direta FactPlus');
+      applyImportCandidates(res.documents);
+      if (res.documents.length === 0 && res.warnings.length === 0) {
+        setImportWarnings(['Nenhum documento devolvido pela conta FactPlus para os tipos selecionados.']);
+      }
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : 'Erro ao sincronizar faturas da FactPlus.');
+    } finally {
+      setImportLoading(false);
+    }
+  };
+
+  const handleFactPlusFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    setImportError(null);
+    setImportWarnings([]);
+    if (!file) return;
+
+    if (file.size > 5 * 1024 * 1024) {
+      setImportError('O ficheiro selecionado excede o limite de 5 MB.');
+      e.target.value = '';
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const content = typeof reader.result === 'string' ? reader.result : '';
+      if (!content.trim()) {
+        setImportError('O ficheiro selecionado está vazio ou ilegível.');
+        return;
+      }
+      setImportLoading(true);
+      setImportFileName(file.name);
+      try {
+        const res = await portalApi.parseFactPlusImportFile(authToken, {
+          filename: file.name,
+          content
+        });
+        setImportSourceLabel(
+          res.source === 'saft-ao'
+            ? `SAF-T (AO) XML — ${file.name}`
+            : `Ficheiro CSV FactPlus — ${file.name}`
+        );
+        applyImportCandidates(res.documents);
+      } catch (err) {
+        setImportCandidates([]);
+        setImportSelectedKeys(new Set());
+        setImportError(
+          err instanceof Error ? err.message : 'Não foi possível ler os documentos do ficheiro FactPlus.'
+        );
+      } finally {
+        setImportLoading(false);
+        e.target.value = '';
+      }
+    };
+    reader.readAsText(file);
+  };
+
+  const handleCommitFactPlusImport = async () => {
+    const selectedPayload = importCandidates
+      .map((doc, idx) => ({ doc, key: getImportCandidateKey(doc, idx) }))
+      .filter(({ doc, key }) => !doc.alreadyExists && importSelectedKeys.has(key))
+      .map(({ doc, key }) => {
+        const studentId = importStudentOverrides[key] || doc.matchedStudentId || null;
+        const matchedStudent = studentId ? studentsList.find((s) => s.id === studentId) : null;
+        return {
+          ...doc,
+          studentId,
+          studentName: matchedStudent?.name || doc.studentName,
+          classGroup: matchedStudent?.classroom_name || 'Importado FactPlus'
+        };
+      });
+
+    if (selectedPayload.length === 0) {
+      showToast('Selecione pelo menos uma fatura nova para importar.');
+      return;
+    }
+
+    setImportCommitting(true);
+    setImportError(null);
+    try {
+      const res = await portalApi.importFactPlusDocuments(authToken, {
+        documents: selectedPayload,
+        notifyParents: importNotifyParents
+      });
+      if (res.records.length > 0) {
+        setFinancialRecords((prev) => [...res.records, ...prev]);
+      }
+      setImportFactPlusModalOpen(false);
+      showToast(
+        `${res.importedCount} fatura(s) importada(s) do sistema FactPlus${
+          res.skippedCount > 0 ? ` • ${res.skippedCount} duplicada(s) ignorada(s)` : ''
+        }!`
+      );
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : 'Erro ao concluir a importação.');
+    } finally {
+      setImportCommitting(false);
+    }
+  };
+
+  const handleSendReceiptByFactPlus = async () => {
+    if (!receiptModalRecord) return;
+    setSendingReceiptEmail(true);
+    try {
+      const res = await portalApi.sendInvoiceFactPlusEmail(authToken, receiptModalRecord.id, {
+        email: receiptSendEmail.trim() || undefined
+      });
+      showToast(res.message);
+      setReceiptSendEmail('');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Não foi possível enviar o documento pela FactPlus.');
+    } finally {
+      setSendingReceiptEmail(false);
+    }
+  };
+
   const handleAnnouncementFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     setAnnAttachmentError(null);
@@ -1221,7 +1508,7 @@ export default function AdminSchoolDashboard({
   const adminToolbarControls = (
     <>
       <div className="flex items-center gap-2 text-xs min-w-0">
-        <span className="font-bold text-[#8c6b6d] whitespace-nowrap">Administração</span>
+        <span className="font-bold text-[#ed145b] whitespace-nowrap">Direcção Geral</span>
         <span className="text-[#c9b4a8]" aria-hidden="true">/</span>
         <span className="font-extrabold text-[#211a14] whitespace-nowrap truncate">
           {adminSectionMeta[activeSection].label}
@@ -1318,7 +1605,7 @@ export default function AdminSchoolDashboard({
   return (
     <div
       role="region"
-      aria-label="Painel de Administração e Gestão Escolar"
+      aria-label="Painel da Direcção Geral e Gestão Executiva"
       className="bg-[#fff8f5] text-[#211a14] w-full flex-1 flex flex-col overflow-hidden font-['Nunito_Sans'] antialiased min-h-0"
     >
       {headerPortalTarget && createPortal(adminToolbarControls, headerPortalTarget)}
@@ -1982,6 +2269,15 @@ export default function AdminSchoolDashboard({
 
                       <button
                         type="button"
+                        onClick={openImportFactPlusModal}
+                        className="min-h-[38px] px-3 py-1.5 rounded-xl bg-sky-50 border border-sky-200 hover:bg-sky-100 text-[#00a6c0] font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>Importar FactPlus</span>
+                      </button>
+
+                      <button
+                        type="button"
                         onClick={() => setAddExpenseModalOpen(true)}
                         className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#211a14] hover:bg-[#382b22] text-white font-bold text-xs flex items-center gap-1.5 shadow-sm cursor-pointer"
                       >
@@ -2240,77 +2536,40 @@ export default function AdminSchoolDashboard({
                           <div>
                             <p className="font-bold">
                               {factPlusStatus?.configured
-                                ? 'API FactPlus (Angola AGT) ligada no servidor'
-                                : 'Pré-validação AGT ativa • Chave FactPlus ainda não configurada no servidor'}
+                                ? 'Faturação Eletrónica FactPlus (Angola AGT) ativa'
+                                : 'Pré-validação AGT ativa • Certificação online pendente'}
                             </p>
                             <p className="text-[11px] opacity-85">
                               {factPlusStatus?.configured
-                                ? `Endpoint ativo: ${factPlusStatus.apiUrl} • Clique em "FactPlus" em qualquer fatura para certificar ou consultar.`
-                                : 'Para certificação online na FactPlus, adicione a variável secreta FACTPLUS_API_KEY nas definições do ambiente do servidor.'}
+                                ? 'Clique em "FactPlus" em qualquer fatura para validar ou consultar o estado fiscal.'
+                                : 'A pré-validação fiscal AGT local está ativa. A certificação online fica disponível assim que for ativada no servidor.'}
                             </p>
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setVerifyRefResult(null);
-                            setVerifyRefInput('');
-                            setVerifyRefRecordId('');
-                            setVerifyRefModalOpen(true);
-                          }}
-                          className="px-3 py-1.5 rounded-lg bg-white border border-[#eee0d6] text-[#211a14] font-bold text-[11px] flex items-center gap-1.5 cursor-pointer shrink-0"
-                        >
-                          <ShieldCheck className="w-3.5 h-3.5 text-[#00a6c0]" />
-                          <span>Validar Referência</span>
-                        </button>
-                      </div>
+                        <div className="flex items-center gap-2 flex-wrap shrink-0">
+                          <button
+                            type="button"
+                            onClick={openImportFactPlusModal}
+                            className="px-3 py-1.5 rounded-lg bg-[#00a6c0] hover:bg-cyan-700 text-white font-bold text-[11px] flex items-center gap-1.5 cursor-pointer shrink-0"
+                          >
+                            <Upload className="w-3.5 h-3.5" />
+                            <span>Importar do FactPlus</span>
+                          </button>
 
-                      {/* Estado das Chaves VAPID (Web Push em portal_config) */}
-                      <div
-                        className={`rounded-xl border px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs ${
-                          vapidStatus?.storedInDb
-                            ? 'bg-sky-50/70 border-sky-200 text-sky-950'
-                            : 'bg-amber-50/70 border-amber-200 text-amber-900'
-                        }`}
-                      >
-                        <div className="flex items-start sm:items-center gap-2.5 min-w-0">
-                          <Bell
-                            className={`w-4 h-4 shrink-0 mt-0.5 sm:mt-0 ${
-                              vapidStatus?.storedInDb ? 'text-[#00a6c0]' : 'text-amber-700'
-                            }`}
-                          />
-                          <div className="min-w-0">
-                            <p className="font-bold">
-                              {vapidStatus?.storedInDb
-                                ? 'Notificações Push (VAPID) guardadas em portal_config (Supabase)'
-                                : vapidStatus?.schemaMissing
-                                ? 'Tabela portal_config ainda não criada no Supabase'
-                                : 'Chaves Push (VAPID) ainda não gravadas em portal_config'}
-                            </p>
-                            <p className="text-[11px] opacity-85 truncate">
-                              {vapidStatus?.storedInDb && vapidStatus.publicKey
-                                ? `Chave pública ativa (web_push_vapid): ${vapidStatus.publicKey.slice(0, 26)}...`
-                                : vapidStatus?.schemaMissing
-                                ? 'Execute supabase/schema.sql no SQL Editor do Supabase e clique ao lado para gerar as chaves.'
-                                : 'Clique para gerar o par VAPID e gravar automaticamente na tabela portal_config.'}
-                            </p>
-                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setVerifyRefResult(null);
+                              setVerifyRefInput('');
+                              setVerifyRefRecordId('');
+                              setVerifyRefModalOpen(true);
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-white border border-[#eee0d6] text-[#211a14] font-bold text-[11px] flex items-center gap-1.5 cursor-pointer shrink-0"
+                          >
+                            <ShieldCheck className="w-3.5 h-3.5 text-[#00a6c0]" />
+                            <span>Validar Referência</span>
+                          </button>
                         </div>
-                        <button
-                          type="button"
-                          disabled={vapidBusy}
-                          onClick={() => handleGenerateVapidKeys(Boolean(vapidStatus?.storedInDb))}
-                          className="px-3 py-1.5 rounded-lg bg-white border border-[#eee0d6] hover:bg-[#fff8f5] text-[#211a14] font-bold text-[11px] flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-60"
-                        >
-                          <RefreshCw className={`w-3.5 h-3.5 text-[#00a6c0] ${vapidBusy ? 'animate-spin' : ''}`} />
-                          <span>
-                            {vapidBusy
-                              ? 'A gerar...'
-                              : vapidStatus?.storedInDb
-                              ? 'Regenerar Chaves VAPID'
-                              : 'Gerar Chaves em portal_config'}
-                          </span>
-                        </button>
                       </div>
 
                       {/* Filtros de Estado e Turma */}
@@ -2548,6 +2807,14 @@ export default function AdminSchoolDashboard({
                           </div>
 
                           <div className="flex items-center gap-2 flex-wrap shrink-0">
+                            <button
+                              type="button"
+                              onClick={openImportFactPlusModal}
+                              className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-sky-50 border border-sky-200 hover:bg-sky-100 text-[#00a6c0] font-bold text-xs flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                            >
+                              <Upload className="w-3.5 h-3.5" />
+                              <span>Importar FactPlus</span>
+                            </button>
                             <button
                               type="button"
                               onClick={handleExportHistoryCsv}
@@ -3252,6 +3519,48 @@ export default function AdminSchoolDashboard({
                     </button>
                   </div>
 
+                  {defaultStaffPassword && (
+                    <div className="bg-white rounded-2xl border border-[#eee0d6] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
+                      <div className="flex items-start gap-3">
+                        <div className="w-9 h-9 rounded-xl bg-amber-100 text-amber-800 flex items-center justify-center shrink-0 mt-0.5">
+                          <KeyRound className="w-4 h-4" />
+                        </div>
+                        <div className="text-xs space-y-0.5">
+                          <p className="font-bold text-[#211a14]">
+                            Palavra-passe Padrão de 1.º Acesso
+                          </p>
+                          <p className="text-[#5c3f42]">
+                            Esta palavra-passe provisória só permite entrar pela primeira vez para atualizar para uma nova senha pessoal.
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                        <span className="px-3 py-1.5 rounded-xl bg-[#fff8f5] border border-[#eee0d6] font-mono text-xs font-extrabold text-[#211a14] select-all">
+                          {defaultStaffPassword}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleCopyDefaultPassword}
+                          className="px-2.5 py-1.5 rounded-xl bg-[#faebe1] hover:bg-[#eee0d6] text-[#5c3f42] font-bold text-xs inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                          <span>Copiar</span>
+                        </button>
+                        {!defaultPasswordLockedByEnv && (
+                          <button
+                            type="button"
+                            disabled={rotatingDefaultPassword}
+                            onClick={handleRotateDefaultPassword}
+                            className="px-2.5 py-1.5 rounded-xl bg-sky-50 hover:bg-sky-100 text-[#00a6c0] font-bold text-xs inline-flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                          >
+                            <RefreshCw className={`w-3.5 h-3.5 ${rotatingDefaultPassword ? 'animate-spin' : ''}`} />
+                            <span>Gerar Nova</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
                   <div className="bg-white rounded-2xl border border-[#eee0d6] overflow-hidden shadow-xs">
                     <div className="overflow-x-auto">
                       <table className="w-full text-left text-xs">
@@ -3280,7 +3589,10 @@ export default function AdminSchoolDashboard({
                               <td className="p-3.5">
                                 <span
                                   className={`px-2 py-0.5 rounded font-bold text-[10px] inline-block ${
-                                    staff.role === 'admin'
+                                    staff.role === 'admin' &&
+                                    `${staff.access_level} ${staff.department}`.toLowerCase().includes('pedag')
+                                      ? 'bg-cyan-100 text-cyan-800'
+                                      : staff.role === 'admin'
                                       ? 'bg-purple-100 text-purple-800'
                                       : staff.role === 'educador'
                                       ? 'bg-sky-100 text-sky-800'
@@ -3291,32 +3603,50 @@ export default function AdminSchoolDashboard({
                                 </span>
                               </td>
                               <td className="p-3.5">
-                                <span className="text-[#5c3f42] font-mono text-[11px]">{staff.last_access}</span>
+                                {staff.last_access?.includes('1.º acesso') || staff.last_access?.includes('1.º Acesso') ? (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-bold text-[10px]">
+                                    <Clock className="w-3 h-3" />
+                                    <span>1.º Acesso Pendente</span>
+                                  </span>
+                                ) : (
+                                  <span className="text-[#5c3f42] font-mono text-[11px]">{staff.last_access}</span>
+                                )}
                               </td>
                               <td className="p-3.5 text-right">
-                                {staff.id !== currentUser.id && (
+                                <div className="inline-flex items-center justify-end gap-1.5">
                                   <button
                                     type="button"
-                                    onClick={() => handleToggleStaffAccess(staff)}
-                                    className={`px-2.5 py-1 rounded-lg font-bold text-[11px] transition-colors inline-flex items-center gap-1 cursor-pointer ${
-                                      staff.status === 'Ativo'
-                                        ? 'bg-red-50 text-red-700 hover:bg-red-100'
-                                        : 'bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
-                                    }`}
+                                    onClick={() => handleOpenEditStaff(staff)}
+                                    className="px-2.5 py-1 rounded-lg font-bold text-[11px] transition-colors inline-flex items-center gap-1 cursor-pointer bg-sky-50 text-[#00a6c0] hover:bg-sky-100"
                                   >
-                                    {staff.status === 'Ativo' ? (
-                                      <>
-                                        <UserX className="w-3.5 h-3.5" />
-                                        <span>Revogar</span>
-                                      </>
-                                    ) : (
-                                      <>
-                                        <UserCheck className="w-3.5 h-3.5" />
-                                        <span>Reativar</span>
-                                      </>
-                                    )}
+                                    <Pencil className="w-3 h-3" />
+                                    <span>Editar</span>
                                   </button>
-                                )}
+
+                                  {staff.id !== currentUser.id && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleToggleStaffAccess(staff)}
+                                      className={`px-2.5 py-1 rounded-lg font-bold text-[11px] transition-colors inline-flex items-center gap-1 cursor-pointer ${
+                                        staff.status === 'Ativo'
+                                          ? 'bg-red-50 text-red-700 hover:bg-red-100'
+                                          : 'bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                                      }`}
+                                    >
+                                      {staff.status === 'Ativo' ? (
+                                        <>
+                                          <UserX className="w-3.5 h-3.5" />
+                                          <span>Revogar</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <UserCheck className="w-3.5 h-3.5" />
+                                          <span>Reativar</span>
+                                        </>
+                                      )}
+                                    </button>
+                                  )}
+                                </div>
                               </td>
                             </tr>
                           ))}
@@ -3656,10 +3986,34 @@ export default function AdminSchoolDashboard({
               </div>
             </div>
 
+            {factPlusStatus?.configured && receiptModalRecord.factplus_reference && (
+              <div className="p-3 rounded-2xl bg-sky-50/70 border border-sky-200 flex flex-col sm:flex-row sm:items-center gap-2 print-hide text-xs">
+                <input
+                  type="email"
+                  value={receiptSendEmail}
+                  onChange={(e) => setReceiptSendEmail(e.target.value)}
+                  placeholder="E-mail do encarregado (opcional se já associado)"
+                  className="flex-1 px-3 py-2 rounded-xl border border-sky-200 bg-white focus:outline-none focus:border-[#00a6c0]"
+                />
+                <button
+                  type="button"
+                  disabled={sendingReceiptEmail}
+                  onClick={handleSendReceiptByFactPlus}
+                  className="px-3.5 py-2 rounded-xl bg-[#00a6c0] hover:bg-cyan-700 text-white font-bold flex items-center justify-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-60"
+                >
+                  <Mail className="w-3.5 h-3.5" />
+                  <span>{sendingReceiptEmail ? 'A enviar...' : 'Enviar via FactPlus'}</span>
+                </button>
+              </div>
+            )}
+
             <div className="flex justify-end gap-2 pt-2 print-hide">
               <button
                 type="button"
-                onClick={() => setReceiptModalRecord(null)}
+                onClick={() => {
+                  setReceiptModalRecord(null);
+                  setReceiptSendEmail('');
+                }}
                 className="px-4 py-2 bg-[#faebe1] text-[#5c3f42] rounded-xl text-xs font-bold cursor-pointer"
               >
                 Fechar
@@ -3977,10 +4331,11 @@ export default function AdminSchoolDashboard({
                   className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-white"
                 >
                   <option value="Educadora (Tia)">Educadora (Tia - Observações & Chamadas)</option>
+                  <option value="Direcção Pedagógica">Direcção Pedagógica (Turmas, Planos & SPO)</option>
+                  <option value="Direcção Geral">Direcção Geral (Finanças, Acessos & Gestão)</option>
                   <option value="Pais">Pais / Encarregado de Educação</option>
                   <option value="Portaria">Portaria / Segurança</option>
                   <option value="SPO">SPO (Psicologia e Apoio)</option>
-                  <option value="Admin">Administração / Secretaria</option>
                 </select>
               </div>
 
@@ -4027,17 +4382,72 @@ export default function AdminSchoolDashboard({
                 </div>
               </div>
 
-              <div>
-                <label className="font-bold text-[#5c3f42] block mb-1">Palavra-passe Inicial (mín. 8 caracteres) *</label>
-                <input
-                  type="password"
-                  required
-                  minLength={8}
-                  value={newStaffPassword}
-                  onChange={(e) => setNewStaffPassword(e.target.value)}
-                  placeholder="••••••••"
-                  className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-[#fff8f5]"
-                />
+              <div className="space-y-2">
+                <label className="font-bold text-[#5c3f42] block">Modo de Palavra-passe Inicial</label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNewStaffUseDefaultPassword(true);
+                      setNewStaffRequireChange(true);
+                    }}
+                    className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                      newStaffUseDefaultPassword
+                        ? 'bg-amber-50 border-amber-300 text-[#211a14]'
+                        : 'bg-[#fff8f5] border-[#eee0d6] text-[#5c3f42]'
+                    }`}
+                  >
+                    <span className="font-bold block">Palavra-passe Padrão</span>
+                    <span className="text-[10px] text-[#5c3f42]">Atualiza obrigatoriamente no 1.º login</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNewStaffUseDefaultPassword(false)}
+                    className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                      !newStaffUseDefaultPassword
+                        ? 'bg-pink-50 border-pink-300 text-[#211a14]'
+                        : 'bg-[#fff8f5] border-[#eee0d6] text-[#5c3f42]'
+                    }`}
+                  >
+                    <span className="font-bold block">Definir Manualmente</span>
+                    <span className="text-[10px] text-[#5c3f42]">Escolher senha personalizada</span>
+                  </button>
+                </div>
+
+                {newStaffUseDefaultPassword ? (
+                  <div className="p-3 rounded-xl bg-amber-50/70 border border-amber-200 text-[11px] text-amber-950 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold">Palavra-passe de 1.º acesso:</span>
+                      <span className="font-mono font-extrabold bg-white px-2 py-0.5 rounded border border-amber-200 select-all">
+                        {defaultStaffPassword || 'Gerada no servidor'}
+                      </span>
+                    </div>
+                    <p className="text-amber-900">
+                      Ao entrar com esta senha, o portal exigirá a criação de uma nova palavra-passe antes de liberar o acesso.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-2 pt-1">
+                    <input
+                      type="password"
+                      required={!newStaffUseDefaultPassword}
+                      minLength={8}
+                      value={newStaffPassword}
+                      onChange={(e) => setNewStaffPassword(e.target.value)}
+                      placeholder="Mínimo 8 caracteres"
+                      className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-[#fff8f5]"
+                    />
+                    <label className="flex items-center gap-2 font-semibold text-[#5c3f42] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={newStaffRequireChange}
+                        onChange={(e) => setNewStaffRequireChange(e.target.checked)}
+                        className="accent-[#ed145b]"
+                      />
+                      <span>Exigir atualização para nova palavra-passe no primeiro login</span>
+                    </label>
+                  </div>
+                )}
               </div>
 
               <div className="flex justify-end gap-2 pt-2">
@@ -4050,6 +4460,162 @@ export default function AdminSchoolDashboard({
                   className="px-4 py-2 bg-[#ed145b] text-white rounded-xl font-bold hover:bg-pink-600 cursor-pointer disabled:opacity-60"
                 >
                   {submitting ? 'A guardar...' : 'Criar Conta'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: EDITAR UTILIZADOR DO PORTAL */}
+      {editStaffTarget && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-60 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl border border-[#eee0d6]">
+            <div className="flex items-center justify-between pb-3 border-b border-[#eee0d6]">
+              <h3 className="font-bold text-sm text-[#211a14] font-['Quicksand']">
+                Editar Utilizador do Portal
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditStaffTarget(null)}
+                className="p-1 text-[#8c6b6d] cursor-pointer"
+                aria-label="Fechar modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleUpdateStaff} className="space-y-3 text-xs">
+              <div>
+                <label className="font-bold text-[#5c3f42] block mb-1">
+                  Perfil de Acesso *
+                </label>
+                <select
+                  value={editStaffRole}
+                  disabled={editStaffTarget.id === currentUser.id}
+                  onChange={(e) => setEditStaffRole(e.target.value as any)}
+                  className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-white disabled:opacity-60"
+                >
+                  <option value="Educadora (Tia)">Educadora (Tia - Observações & Chamadas)</option>
+                  <option value="Direcção Pedagógica">Direcção Pedagógica (Turmas, Planos & SPO)</option>
+                  <option value="Direcção Geral">Direcção Geral (Finanças, Acessos & Gestão)</option>
+                  <option value="Pais">Pais / Encarregado de Educação</option>
+                  <option value="Portaria">Portaria / Segurança</option>
+                  <option value="SPO">SPO (Psicologia e Apoio)</option>
+                </select>
+                {editStaffTarget.id === currentUser.id && (
+                  <p className="text-[11px] text-[#8c6b6d] mt-1">
+                    Por segurança, não é possível alterar o seu próprio perfil de acesso.
+                  </p>
+                )}
+              </div>
+
+              <div>
+                <label className="font-bold text-[#5c3f42] block mb-1">
+                  Nome Completo *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={editStaffName}
+                  onChange={(e) => setEditStaffName(e.target.value)}
+                  className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-[#fff8f5]"
+                />
+                {editStaffRole === 'Educadora (Tia)' && editStaffName.trim() && (
+                  <p className="text-[11px] text-[#ed145b] font-bold mt-1">
+                    Apresentação como Educadora: <span className="bg-pink-100 px-2 py-0.5 rounded">{formatEducatorName(editStaffName)}</span>
+                  </p>
+                )}
+              </div>
+
+              <div>
+                <label className="font-bold text-[#5c3f42] block mb-1">E-mail de Acesso *</label>
+                <input
+                  type="email"
+                  required
+                  value={editStaffEmail}
+                  onChange={(e) => setEditStaffEmail(e.target.value)}
+                  className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-[#fff8f5]"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Telefone (Opcional)</label>
+                  <input
+                    type="text"
+                    value={editStaffPhone}
+                    onChange={(e) => setEditStaffPhone(e.target.value)}
+                    placeholder="+244 9..."
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-[#fff8f5]"
+                  />
+                </div>
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">NIF (Opcional)</label>
+                  <input
+                    type="text"
+                    value={editStaffNif}
+                    onChange={(e) => setEditStaffNif(e.target.value)}
+                    placeholder="541..."
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-[#fff8f5]"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                {editStaffTarget.id !== currentUser.id && (
+                  <label className="flex items-start gap-2 p-2.5 rounded-xl bg-amber-50/70 border border-amber-200 text-[#211a14] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={editStaffResetDefault}
+                      onChange={(e) => {
+                        setEditStaffResetDefault(e.target.checked);
+                        if (e.target.checked) setEditStaffPassword('');
+                      }}
+                      className="accent-amber-600 mt-0.5"
+                    />
+                    <div>
+                      <span className="font-bold block">
+                        Repor para palavra-passe padrão de 1.º acesso
+                        {defaultStaffPassword ? ` (${defaultStaffPassword})` : ''}
+                      </span>
+                      <span className="text-[10px] text-[#5c3f42] block">
+                        O utilizador entrará com a senha padrão e será obrigado a criar uma nova no próximo login.
+                      </span>
+                    </div>
+                  </label>
+                )}
+
+                {!editStaffResetDefault && (
+                  <div>
+                    <label className="font-bold text-[#5c3f42] block mb-1">
+                      Nova Palavra-passe Manual (Opcional, mín. 8 caracteres)
+                    </label>
+                    <input
+                      type="password"
+                      minLength={8}
+                      value={editStaffPassword}
+                      onChange={(e) => setEditStaffPassword(e.target.value)}
+                      placeholder="Deixe vazio para manter a atual"
+                      className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-[#fff8f5]"
+                    />
+                  </div>
+                )}
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setEditStaffTarget(null)}
+                  className="px-4 py-2 bg-[#faebe1] text-[#5c3f42] rounded-xl font-bold cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="px-4 py-2 bg-[#00a6c0] text-white rounded-xl font-bold hover:bg-sky-700 cursor-pointer disabled:opacity-60"
+                >
+                  {submitting ? 'A guardar...' : 'Guardar Alterações'}
                 </button>
               </div>
             </form>
@@ -4121,8 +4687,8 @@ export default function AdminSchoolDashboard({
                       </p>
                       <p className="opacity-90 mt-0.5">
                         {factPlusStatus?.configured
-                          ? `Ligação ativa (${factPlusStatus.apiUrl}): o documento será transmitido e certificado imediatamente na emissão.`
-                          : 'Pré-validação AGT local automática ativa. Adicione FACTPLUS_API_KEY nas definições do servidor para certificação online imediata.'}
+                          ? 'Ligação ativa: o documento será transmitido e certificado automaticamente na emissão.'
+                          : 'Pré-validação fiscal AGT local automática ativa na emissão do documento.'}
                       </p>
                     </div>
                   </div>
@@ -4300,7 +4866,7 @@ export default function AdminSchoolDashboard({
                     <span className="font-bold text-[11px] uppercase tracking-wider text-[#5c3f42]">
                       Campos Obrigatórios de Conformidade Fiscal (AGT)
                     </span>
-                    <span className="text-[10px] font-bold text-[#00a6c0]">FactPlus API</span>
+                    <span className="text-[10px] font-bold text-[#00a6c0]">Certificação FactPlus</span>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -4966,7 +5532,7 @@ export default function AdminSchoolDashboard({
 
               {!factPlusStatus?.configured && (
                 <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-xl p-2.5">
-                  Configure a variável secreta <span className="font-mono font-bold">FACTPLUS_API_KEY</span> no servidor para consultar referências online.
+                  A consulta online de referências na FactPlus ainda não está ativa no servidor.
                 </p>
               )}
             </form>
@@ -5261,6 +5827,440 @@ export default function AdminSchoolDashboard({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: IMPORTAR SISTEMA DE FACTURAÇÃO FACTPLUS */}
+      {importFactPlusModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="import-factplus-modal-title"
+          className="fixed inset-0 z-60 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto"
+        >
+          <div className="bg-white rounded-3xl max-w-4xl w-full max-h-[92vh] flex flex-col shadow-2xl border border-[#eee0d6] overflow-hidden">
+            {/* Cabeçalho */}
+            <div className="px-6 py-4 border-b border-[#eee0d6] flex items-center justify-between bg-[#fff8f5]">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-sky-100 text-[#00a6c0] flex items-center justify-center shrink-0">
+                  <Upload className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3
+                    id="import-factplus-modal-title"
+                    className="font-bold text-sm text-[#211a14] font-['Quicksand']"
+                  >
+                    Importar Sistema de Facturação FactPlus
+                  </h3>
+                  <p className="text-[11px] text-[#5c3f42]">
+                    Sincronize faturas diretamente da sua conta FactPlus ou carregue um ficheiro SAF-T (AO) / CSV exportado
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setImportFactPlusModalOpen(false)}
+                className="p-1.5 text-[#8c6b6d] hover:text-[#211a14] cursor-pointer"
+                aria-label="Fechar modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Corpo rolável */}
+            <div className="p-6 space-y-4 overflow-y-auto flex-1 text-xs">
+              {/* Abas de Origem */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setImportTab('online');
+                    setImportError(null);
+                  }}
+                  className={`p-3 rounded-2xl border text-left transition-colors cursor-pointer ${
+                    importTab === 'online'
+                      ? 'border-[#00a6c0] bg-sky-50/70 text-[#211a14]'
+                      : 'border-[#eee0d6] bg-white text-[#5c3f42] hover:bg-[#fff8f5]'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold flex items-center gap-1.5">
+                      <RefreshCw className="w-3.5 h-3.5 text-[#00a6c0]" />
+                      <span>Sincronização Direta Online</span>
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${
+                        factPlusStatus?.configured
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-amber-100 text-amber-800'
+                      }`}
+                    >
+                      {factPlusStatus?.configured ? 'Ativa' : 'Pendente'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-[#5c3f42] mt-1">
+                    Procura faturas, faturas-recibo e proformas emitidas na sua conta FactPlus.
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setImportTab('file');
+                    setImportError(null);
+                  }}
+                  className={`p-3 rounded-2xl border text-left transition-colors cursor-pointer ${
+                    importTab === 'file'
+                      ? 'border-[#ed145b] bg-pink-50/60 text-[#211a14]'
+                      : 'border-[#eee0d6] bg-white text-[#5c3f42] hover:bg-[#fff8f5]'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold flex items-center gap-1.5">
+                      <FileSpreadsheet className="w-3.5 h-3.5 text-[#ed145b]" />
+                      <span>Ficheiro FactPlus (SAF-T AO / CSV)</span>
+                    </span>
+                    <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-100 text-emerald-800">
+                      Disponível
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-[#5c3f42] mt-1">
+                    Importe o ficheiro XML (SAF-T Angola) ou CSV exportado do painel FactPlus.
+                  </p>
+                </button>
+              </div>
+
+              {/* Painel Aba 1: Sincronização Direta */}
+              {importTab === 'online' && (
+                <div className="p-4 rounded-2xl border border-[#eee0d6] bg-[#fff8f5] space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <p className="font-bold text-[#211a14]">Tipos de Documentos a Sincronizar</p>
+                      <div className="flex flex-wrap gap-3 mt-1.5">
+                        {(
+                          [
+                            { id: 'factura', label: 'Facturas (FT)' },
+                            { id: 'factura-recibo', label: 'Facturas-Recibo (FR)' },
+                            { id: 'proforma', label: 'Proformas (PP)' }
+                          ] as const
+                        ).map((dt) => (
+                          <label key={dt.id} className="flex items-center gap-1.5 font-semibold text-[#5c3f42] cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={importDocTypes.includes(dt.id)}
+                              onChange={(e) => {
+                                if (e.target.checked) {
+                                  setImportDocTypes((prev) => Array.from(new Set([...prev, dt.id])));
+                                } else {
+                                  setImportDocTypes((prev) => prev.filter((item) => item !== dt.id));
+                                }
+                              }}
+                              className="accent-[#00a6c0]"
+                            />
+                            <span>{dt.label}</span>
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={importLoading || importDocTypes.length === 0}
+                      onClick={handleFetchFactPlusOnline}
+                      className="min-h-[40px] px-4 py-2 rounded-xl bg-[#00a6c0] hover:bg-cyan-700 text-white font-bold flex items-center justify-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-60"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${importLoading ? 'animate-spin' : ''}`} />
+                      <span>{importLoading ? 'A procurar na FactPlus...' : 'Buscar Faturas da FactPlus'}</span>
+                    </button>
+                  </div>
+
+                  {!factPlusStatus?.configured && (
+                    <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px]">
+                      <span>
+                        A ligação online direta com a FactPlus ainda não está ativa no servidor. Pode importar agora mesmo usando um ficheiro exportado da FactPlus.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setImportTab('file')}
+                        className="px-3 py-1.5 rounded-lg bg-amber-700 text-white font-bold whitespace-nowrap cursor-pointer shrink-0"
+                      >
+                        Usar Ficheiro SAF-T / CSV
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Painel Aba 2: Ficheiro SAF-T / CSV */}
+              {importTab === 'file' && (
+                <div className="p-4 rounded-2xl border border-[#eee0d6] bg-[#fff8f5] space-y-2.5">
+                  <label className="flex flex-col sm:flex-row items-center justify-between gap-3 p-4 rounded-xl border-2 border-dashed border-[#e8d5c8] bg-white hover:border-[#ed145b] transition-colors cursor-pointer">
+                    <div className="flex items-center gap-3">
+                      <FileCode className="w-7 h-7 text-[#ed145b] shrink-0" />
+                      <div>
+                        <p className="font-bold text-[#211a14]">
+                          {importFileName
+                            ? `Ficheiro carregado: ${importFileName}`
+                            : 'Selecionar ficheiro SAF-T (AO) .xml ou mapa .csv exportado da FactPlus'}
+                        </p>
+                        <p className="text-[11px] text-[#5c3f42]">
+                          Suporta exportações SAF-T (AO 1.01_01) XML ou CSV/TSV da FactPlus (até 5 MB). Duplicados são ignorados automaticamente.
+                        </p>
+                      </div>
+                    </div>
+                    <span className="px-3.5 py-2 rounded-xl bg-[#ed145b] text-white font-bold text-xs shrink-0">
+                      {importLoading ? 'A analisar...' : 'Escolher Ficheiro'}
+                    </span>
+                    <input
+                      type="file"
+                      accept=".xml,.csv,.txt"
+                      onChange={handleFactPlusFileSelect}
+                      className="sr-only"
+                    />
+                  </label>
+                </div>
+              )}
+
+              {/* Avisos e Erros */}
+              {importWarnings.length > 0 && (
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 space-y-1 text-[11px]">
+                  {importWarnings.map((w, idx) => (
+                    <p key={idx} className="flex items-start gap-1.5">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-700" />
+                      <span>{w}</span>
+                    </p>
+                  ))}
+                </div>
+              )}
+
+              {importError && (
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 flex items-start gap-2 text-[11px]">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span className="font-semibold">{importError}</span>
+                </div>
+              )}
+
+              {/* Pré-visualização dos Documentos Encontrados */}
+              {importCandidates.length > 0 && (() => {
+                const newCandidatesCount = importCandidates.filter((c) => !c.alreadyExists).length;
+                const existingCount = importCandidates.length - newCandidatesCount;
+                const q = importSearch.trim().toLowerCase();
+                const visibleRows = importCandidates
+                  .map((doc, idx) => ({ doc, idx, key: getImportCandidateKey(doc, idx) }))
+                  .filter(({ doc }) => {
+                    if (!q) return true;
+                    return (
+                      doc.invoiceNumber.toLowerCase().includes(q) ||
+                      doc.guardianName.toLowerCase().includes(q) ||
+                      doc.nif.includes(q) ||
+                      doc.description.toLowerCase().includes(q)
+                    );
+                  });
+                const selectedTotalAmount = importCandidates.reduce((sum, doc, idx) => {
+                  const key = getImportCandidateKey(doc, idx);
+                  if (!doc.alreadyExists && importSelectedKeys.has(key)) {
+                    return sum + Number(doc.amount || 0);
+                  }
+                  return sum;
+                }, 0);
+
+                return (
+                  <div className="space-y-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-[#fff8f5] p-3 rounded-2xl border border-[#eee0d6]">
+                      <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                        {importSourceLabel && (
+                          <span className="px-2.5 py-1 rounded-lg bg-white border border-[#eee0d6] font-bold text-[#211a14]">
+                            {importSourceLabel}
+                          </span>
+                        )}
+                        <span className="px-2.5 py-1 rounded-lg bg-emerald-100 text-emerald-800 font-bold">
+                          {newCandidatesCount} nova(s)
+                        </span>
+                        {existingCount > 0 && (
+                          <span className="px-2.5 py-1 rounded-lg bg-stone-200 text-stone-700 font-bold">
+                            {existingCount} já existente(s)
+                          </span>
+                        )}
+                        <span className="font-bold text-[#00a6c0] tabular-nums">
+                          Selecionadas: {importSelectedKeys.size} · Kz {selectedTotalAmount.toLocaleString('pt-PT')}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          value={importSearch}
+                          onChange={(e) => setImportSearch(e.target.value)}
+                          placeholder="Filtrar faturas..."
+                          className="px-3 py-1.5 rounded-xl border border-[#eee0d6] bg-white text-xs focus:outline-none focus:border-[#00a6c0]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (importSelectedKeys.size === newCandidatesCount) {
+                              setImportSelectedKeys(new Set());
+                            } else {
+                              const all = new Set<string>();
+                              importCandidates.forEach((doc, idx) => {
+                                if (!doc.alreadyExists) all.add(getImportCandidateKey(doc, idx));
+                              });
+                              setImportSelectedKeys(all);
+                            }
+                          }}
+                          className="px-2.5 py-1.5 rounded-xl bg-white border border-[#eee0d6] font-bold text-[11px] text-[#211a14] hover:bg-[#faebe1] cursor-pointer whitespace-nowrap"
+                        >
+                          {importSelectedKeys.size === newCandidatesCount ? 'Desmarcar Todas' : 'Selecionar Novas'}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="border border-[#eee0d6] rounded-2xl overflow-hidden">
+                      <div className="overflow-x-auto max-h-72 overflow-y-auto">
+                        <table className="w-full text-left text-xs">
+                          <thead className="bg-[#fff8f5] border-b border-[#eee0d6] text-[#5c3f42] font-bold uppercase text-[10px] sticky top-0 z-10">
+                            <tr>
+                              <th className="p-2.5 w-8">Imp.</th>
+                              <th className="p-2.5">Fatura & Data</th>
+                              <th className="p-2.5">Cliente & NIF</th>
+                              <th className="p-2.5">Associar Criança (Opcional)</th>
+                              <th className="p-2.5 text-right">Valor</th>
+                              <th className="p-2.5">Estado</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[#eee0d6]">
+                            {visibleRows.map(({ doc, key }) => {
+                              const checked = !doc.alreadyExists && importSelectedKeys.has(key);
+                              const currentStudentId = importStudentOverrides[key] ?? doc.matchedStudentId ?? '';
+                              return (
+                                <tr
+                                  key={key}
+                                  className={doc.alreadyExists ? 'bg-stone-50 opacity-60' : 'hover:bg-[#fff1e7]/60'}
+                                >
+                                  <td className="p-2.5">
+                                    <input
+                                      type="checkbox"
+                                      disabled={doc.alreadyExists}
+                                      checked={checked}
+                                      onChange={(e) => {
+                                        setImportSelectedKeys((prev) => {
+                                          const next = new Set(prev);
+                                          if (e.target.checked) next.add(key);
+                                          else next.delete(key);
+                                          return next;
+                                        });
+                                      }}
+                                      className="accent-[#00a6c0]"
+                                    />
+                                  </td>
+                                  <td className="p-2.5 whitespace-nowrap">
+                                    <p className="font-mono font-bold text-[#211a14]">{doc.invoiceNumber}</p>
+                                    <span className="text-[10px] text-[#5c3f42]">
+                                      {doc.issueDate}
+                                      {doc.factplusReference ? ` • Ref: ${doc.factplusReference}` : ''}
+                                    </span>
+                                  </td>
+                                  <td className="p-2.5">
+                                    <p className="font-bold text-[#211a14]">{doc.guardianName}</p>
+                                    <span className="text-[10px] text-[#5c3f42] block truncate max-w-[200px]">
+                                      NIF {doc.nif} • {doc.description}
+                                    </span>
+                                  </td>
+                                  <td className="p-2.5">
+                                    {studentsList.length > 0 ? (
+                                      <select
+                                        disabled={doc.alreadyExists}
+                                        value={currentStudentId}
+                                        onChange={(e) =>
+                                          setImportStudentOverrides((prev) => ({
+                                            ...prev,
+                                            [key]: e.target.value
+                                          }))
+                                        }
+                                        className="w-full max-w-[180px] p-1.5 rounded-lg border border-[#eee0d6] bg-white text-[11px]"
+                                      >
+                                        <option value="">-- Sem associação --</option>
+                                        {studentsList.map((st) => (
+                                          <option key={st.id} value={st.id}>
+                                            {st.name} ({st.classroom_name})
+                                          </option>
+                                        ))}
+                                      </select>
+                                    ) : (
+                                      <span className="text-[10px] text-[#8c6b6d]">{doc.studentName}</span>
+                                    )}
+                                  </td>
+                                  <td className="p-2.5 text-right font-bold tabular-nums whitespace-nowrap text-[#211a14]">
+                                    {doc.currency === 'AOA' ? 'Kz' : doc.currency}{' '}
+                                    {Number(doc.amount || 0).toLocaleString('pt-PT')}
+                                  </td>
+                                  <td className="p-2.5 whitespace-nowrap">
+                                    {doc.alreadyExists ? (
+                                      <span className="px-2 py-0.5 rounded bg-stone-200 text-stone-700 font-bold text-[10px]">
+                                        Já importada
+                                      </span>
+                                    ) : (
+                                      <span
+                                        className={`px-2 py-0.5 rounded font-bold text-[10px] ${
+                                          doc.status === 'Liquidado'
+                                            ? 'bg-emerald-100 text-emerald-800'
+                                            : 'bg-amber-100 text-amber-800'
+                                        }`}
+                                      >
+                                        {doc.status}
+                                      </span>
+                                    )}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+
+                    <label className="flex items-center gap-2 text-xs font-semibold text-[#5c3f42] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={importNotifyParents}
+                        onChange={(e) => setImportNotifyParents(e.target.checked)}
+                        className="accent-[#ed145b]"
+                      />
+                      <span>Enviar notificação aos encarregados associados para as novas faturas importadas</span>
+                    </label>
+                  </div>
+                );
+              })()}
+            </div>
+
+            {/* Rodapé */}
+            <div className="px-6 py-4 border-t border-[#eee0d6] bg-[#fff8f5] flex items-center justify-between gap-3 text-xs">
+              <span className="text-[11px] text-[#5c3f42]">
+                Todas as faturas importadas mantêm a referência fiscal FactPlus e ficam disponíveis no Histórico e SAF-T (AO).
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setImportFactPlusModalOpen(false)}
+                  className="px-4 py-2 bg-white border border-[#eee0d6] text-[#5c3f42] rounded-xl font-bold cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={importCommitting || importSelectedKeys.size === 0}
+                  onClick={handleCommitFactPlusImport}
+                  className="px-4 py-2 bg-[#ed145b] hover:bg-pink-600 text-white rounded-xl font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>
+                    {importCommitting
+                      ? 'A importar...'
+                      : `Importar (${importSelectedKeys.size})`}
+                  </span>
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

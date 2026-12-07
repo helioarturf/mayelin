@@ -4,16 +4,16 @@ import App from './App.tsx';
 import './index.css';
 import { registerSW } from 'virtual:pwa-register';
 
-registerSW({
-  onNeedRefresh() {
-    if (confirm('Nova versão disponível. Atualizar agora?')) {
-      window.location.reload();
-    }
-  },
-  onOfflineReady() {
-    console.log('App pronto para funcionar offline');
-  },
-});
+if (import.meta.env.PROD) {
+  registerSW({
+    immediate: true,
+    onRegisterError(error) {
+      console.error('Erro ao registar Service Worker:', error);
+    },
+  });
+} else if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/push-sw.js', { scope: '/' }).catch(() => {});
+}
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

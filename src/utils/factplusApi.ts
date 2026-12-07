@@ -1,7 +1,6 @@
 /**
- * Tipos e nota de integração FactPlus (Angola - Facturação Electrónica AGT).
- * Todas as chamadas à API FactPlus e credenciais (FACTPLUS_API_KEY)
- * são executadas exclusivamente no servidor Express (/api/admin/factplus/*).
+ * Tipos da integração FactPlus (Angola - Facturação Electrónica AGT).
+ * Todas as operações e validações fiscais são processadas exclusivamente no servidor.
  */
 
 export type FactPlusDocumentType =

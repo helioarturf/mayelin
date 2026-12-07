@@ -7,6 +7,7 @@ import { UserRole } from '../types';
 import { SCHOOL_IMAGES } from '../data/mockData';
 import { formatEducatorName } from '../utils/formatters';
 import AdminSchoolDashboard from './AdminSchoolDashboard';
+import PedagogicalDashboard from './PedagogicalDashboard';
 import TeacherSchoolDashboard from './TeacherSchoolDashboard';
 import GuardianSchoolDashboard from './GuardianSchoolDashboard';
 import PortalLoginView from './PortalLoginView';
@@ -51,7 +52,7 @@ export default function ParentPortalModal({
 
   if (!isOpen) return null;
 
-  if (!authToken || !currentUser) {
+  if (!authToken || !currentUser || currentUser.mustChangePassword) {
     return (
       <PortalLoginView
         initialRole={currentRole}
@@ -62,6 +63,7 @@ export default function ParentPortalModal({
   }
 
   const isAdmin = currentUser.role === 'admin';
+  const isPedagogicalDirection = isAdmin && currentUser.directionScope === 'pedagogica';
   const displayName =
     currentUser.role === 'educador'
       ? formatEducatorName(currentUser.name)
@@ -69,7 +71,9 @@ export default function ParentPortalModal({
 
   const activeRoleLabel =
     activeRole === 'admin'
-      ? 'Administração & Gestão'
+      ? isPedagogicalDirection
+        ? 'Direcção Pedagógica'
+        : 'Direcção Geral & Finanças'
       : activeRole === 'educador'
       ? 'Espaço da Educadora (Tia)'
       : 'Portal dos Encarregados';
@@ -152,7 +156,15 @@ export default function ParentPortalModal({
 
       {/* Área Central da Página Inteira */}
       <main className="flex-1 min-h-0 w-full flex flex-col overflow-hidden bg-[#fff8f5]">
-        {activeRole === 'admin' && isAdmin && (
+        {activeRole === 'admin' && isAdmin && isPedagogicalDirection && (
+          <PedagogicalDashboard
+            authToken={authToken}
+            currentUser={currentUser}
+            headerPortalTarget={headerExtrasEl}
+          />
+        )}
+
+        {activeRole === 'admin' && isAdmin && !isPedagogicalDirection && (
           <AdminSchoolDashboard
             authToken={authToken}
             currentUser={currentUser}

@@ -1,15 +1,18 @@
 import type { AgeGroup, ShiftType, UserRole } from '../types';
 
 export type ServerRole = 'admin' | 'educador' | 'pais';
+export type DirectionScope = 'geral' | 'pedagogica';
 
 export interface AuthUser {
   id: string;
   name: string;
   email: string;
   role: ServerRole;
+  directionScope?: DirectionScope;
   title: string;
   avatarLetter: string;
   nif?: string;
+  mustChangePassword?: boolean;
 }
 
 export interface AuthStatusResponse {
@@ -21,6 +24,7 @@ export interface AuthStatusResponse {
 export interface AuthResponse {
   token: string;
   user: AuthUser;
+  requiresPasswordChange?: boolean;
 }
 
 export interface DbClassroom {
@@ -135,7 +139,6 @@ export interface DbFinancialExpense {
 
 export interface FactPlusStatusResponse {
   configured: boolean;
-  apiUrl: string;
 }
 
 export interface FiscalValidationCheck {
@@ -163,6 +166,55 @@ export interface FactPlusVerifyReferenceResponse {
   statusText: string | null;
   message: string;
   record: DbFinancialRecord | null;
+}
+
+export interface FactPlusImportCandidate {
+  invoiceNumber: string;
+  factplusReference: string | null;
+  docType: 'factura' | 'factura-recibo' | 'proforma' | 'nota-credito' | 'nota-debito';
+  guardianName: string;
+  studentName: string;
+  nif: string;
+  description: string;
+  amount: number;
+  status: 'Liquidado' | 'Pendente' | 'Aviso Enviado';
+  factplusStatus: string;
+  issueDate: string;
+  dueDate: string;
+  currency: 'AOA' | 'USD' | 'EUR';
+  taxRate: number;
+  taxExemptionCode: string;
+  clientAddress: string;
+  clientCity: string;
+  clientEmail: string | null;
+  itemCode: string;
+  quantity: number;
+  unitPrice: number;
+  observation: string | null;
+  source: 'factplus-online' | 'saft-ao' | 'csv';
+  alreadyExists: boolean;
+  matchedStudentId: string | null;
+  matchedStudentName: string | null;
+  matchedClassGroup: string | null;
+}
+
+export interface FactPlusFetchDocumentsResponse {
+  configured: boolean;
+  documents: FactPlusImportCandidate[];
+  warnings: string[];
+}
+
+export interface FactPlusParseFileResponse {
+  source: 'saft-ao' | 'csv';
+  totalParsed: number;
+  documents: FactPlusImportCandidate[];
+}
+
+export interface FactPlusImportResultResponse {
+  importedCount: number;
+  skippedCount: number;
+  schemaColumnWarning?: boolean;
+  records: DbFinancialRecord[];
 }
 
 export interface DbAnnouncement {
@@ -332,16 +384,6 @@ export interface DbPortalNotification {
   created_at: string;
 }
 
-export interface AdminVapidStatusResponse {
-  ok?: boolean;
-  storedInDb: boolean;
-  created: boolean;
-  publicKey: string | null;
-  updatedAt: string | null;
-  envConfigured: boolean;
-  schemaMissing?: boolean;
-}
-
 export interface DbRoutineLog {
   id: string;
   student_id: string | null;
@@ -371,6 +413,17 @@ export interface EducatorWorkspaceResponse {
   observations: DbChildObservation[];
   lessonPlans: DbLessonPlan[];
   incidents: DbPedagogicalIncident[];
+}
+
+export interface PedagogicalOverviewResponse {
+  classrooms: DbClassroom[];
+  students: DbStudent[];
+  educators: DbStaffMember[];
+  attendanceRecords: DbAttendanceRecord[];
+  observations: DbChildObservation[];
+  lessonPlans: DbLessonPlan[];
+  incidents: DbPedagogicalIncident[];
+  announcements: DbAnnouncement[];
 }
 
 export interface GuardianWorkspaceResponse {
@@ -457,6 +510,23 @@ export const portalApi = {
     });
   },
 
+  completeFirstLoginPassword(
+    token: string,
+    payload: {
+      currentPassword: string;
+      newPassword: string;
+    }
+  ): Promise<AuthResponse> {
+    return apiRequest<AuthResponse>(
+      '/api/auth/first-login-password',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      },
+      token
+    );
+  },
+
   createAppointment(payload: {
     ageGroup: AgeGroup;
     shift: ShiftType;
@@ -498,20 +568,82 @@ export const portalApi = {
     );
   },
 
+  // Pedagogical Direction
+  getPedagogicalOverview(token: string): Promise<PedagogicalOverviewResponse> {
+    return apiRequest<PedagogicalOverviewResponse>('/api/pedagogica/overview', {}, token);
+  },
+
+  getDefaultStaffPassword(
+    token: string
+  ): Promise<{ defaultPassword: string; source: 'env' | 'database' | 'memory'; lockedByEnv?: boolean }> {
+    return apiRequest<{ defaultPassword: string; source: 'env' | 'database' | 'memory'; lockedByEnv?: boolean }>(
+      '/api/admin/staff/default-password',
+      {},
+      token
+    );
+  },
+
+  rotateDefaultStaffPassword(
+    token: string
+  ): Promise<{ defaultPassword: string; source: 'env' | 'database' | 'memory'; lockedByEnv?: boolean }> {
+    return apiRequest<{ defaultPassword: string; source: 'env' | 'database' | 'memory'; lockedByEnv?: boolean }>(
+      '/api/admin/staff/default-password/rotate',
+      { method: 'POST' },
+      token
+    );
+  },
+
   createStaff(
     token: string,
     payload: {
       name: string;
       email: string;
-      password: string;
-      accessRole: string;
+      password?: string;
+      useDefaultPassword?: boolean;
+      requirePasswordChange?: boolean;
+      accessRole:
+        | 'Educadora (Tia)'
+        | 'Pais'
+        | 'Portaria'
+        | 'SPO'
+        | 'Direcção Geral'
+        | 'Direcção Pedagógica'
+        | string;
       nif?: string;
       phone?: string;
     }
-  ): Promise<{ staff: DbStaffMember }> {
-    return apiRequest<{ staff: DbStaffMember }>(
+  ): Promise<{ staff: DbStaffMember; isProvisional?: boolean; temporaryPassword?: string }> {
+    return apiRequest<{ staff: DbStaffMember; isProvisional?: boolean; temporaryPassword?: string }>(
       '/api/admin/staff',
       { method: 'POST', body: JSON.stringify(payload) },
+      token
+    );
+  },
+
+  updateStaff(
+    token: string,
+    id: string,
+    payload: {
+      name: string;
+      email: string;
+      accessRole:
+        | 'Educadora (Tia)'
+        | 'Pais'
+        | 'Portaria'
+        | 'SPO'
+        | 'Direcção Geral'
+        | 'Direcção Pedagógica'
+        | string;
+      nif?: string;
+      phone?: string;
+      password?: string;
+      resetToDefaultPassword?: boolean;
+      requirePasswordChange?: boolean;
+    }
+  ): Promise<{ staff: DbStaffMember; isProvisional?: boolean; temporaryPassword?: string }> {
+    return apiRequest<{ staff: DbStaffMember; isProvisional?: boolean; temporaryPassword?: string }>(
+      `/api/admin/staff/${encodeURIComponent(id)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) },
       token
     );
   },
@@ -708,6 +840,61 @@ export const portalApi = {
     );
   },
 
+  fetchFactPlusDocuments(
+    token: string,
+    docTypes?: Array<'factura' | 'factura-recibo' | 'proforma' | 'nota-credito' | 'nota-debito'>
+  ): Promise<FactPlusFetchDocumentsResponse> {
+    return apiRequest<FactPlusFetchDocumentsResponse>(
+      '/api/admin/factplus/fetch-documents',
+      { method: 'POST', body: JSON.stringify({ docTypes }) },
+      token
+    );
+  },
+
+  parseFactPlusImportFile(
+    token: string,
+    payload: { filename: string; content: string }
+  ): Promise<FactPlusParseFileResponse> {
+    return apiRequest<FactPlusParseFileResponse>(
+      '/api/admin/factplus/parse-import-file',
+      { method: 'POST', body: JSON.stringify(payload) },
+      token
+    );
+  },
+
+  importFactPlusDocuments(
+    token: string,
+    payload: {
+      documents: Array<
+        Partial<FactPlusImportCandidate> & {
+          invoiceNumber: string;
+          amount: number;
+          studentId?: string | null;
+          classGroup?: string;
+        }
+      >;
+      notifyParents?: boolean;
+    }
+  ): Promise<FactPlusImportResultResponse> {
+    return apiRequest<FactPlusImportResultResponse>(
+      '/api/admin/factplus/import-documents',
+      { method: 'POST', body: JSON.stringify(payload) },
+      token
+    );
+  },
+
+  sendInvoiceFactPlusEmail(
+    token: string,
+    id: string,
+    payload?: { email?: string; subject?: string; message?: string }
+  ): Promise<{ ok: boolean; message: string }> {
+    return apiRequest<{ ok: boolean; message: string }>(
+      `/api/admin/financial/${encodeURIComponent(id)}/send-factplus`,
+      { method: 'POST', body: JSON.stringify(payload ?? {}) },
+      token
+    );
+  },
+
   createAnnouncement(
     token: string,
     payload: {
@@ -770,18 +957,6 @@ export const portalApi = {
     return apiRequest<{ authorization: DbPickupAuthorization }>(
       `/api/admin/authorizations/${encodeURIComponent(id)}`,
       { method: 'PATCH', body: JSON.stringify({ status }) },
-      token
-    );
-  },
-
-  getAdminVapidStatus(token: string): Promise<AdminVapidStatusResponse> {
-    return apiRequest<AdminVapidStatusResponse>('/api/admin/push/vapid-status', {}, token);
-  },
-
-  generateAdminVapidKeys(token: string, rotate = false): Promise<AdminVapidStatusResponse> {
-    return apiRequest<AdminVapidStatusResponse>(
-      '/api/admin/push/generate-vapid',
-      { method: 'POST', body: JSON.stringify({ rotate }) },
       token
     );
   },

@@ -739,8 +739,8 @@ export default function GuardianSchoolDashboard({
     if (activeChild?.teacher_name) {
       list.push(`${formatEducatorName(activeChild.teacher_name)} (Educadora Titular - ${activeChild.classroom_name})`);
     }
-    list.push('Coordenação Pedagógica');
-    list.push('Secretaria Geral & Financeiro');
+    list.push('Direcção Pedagógica');
+    list.push('Direcção Geral & Secretaria');
     return list;
   }, [activeChild]);
 
@@ -799,7 +799,7 @@ export default function GuardianSchoolDashboard({
       setPickupPersonName('');
       setPickupDocumentId('');
       setPickupPhone('');
-      showToast('Autorização de retirada submetida. A Direção/Portaria já pode validá-la.');
+      showToast('Autorização de retirada submetida. A Direcção Geral/Portaria já pode validá-la.');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Erro ao registar autorização.');
     } finally {
@@ -2060,7 +2060,7 @@ export default function GuardianSchoolDashboard({
                         Canal Direto de Comunicação & Circulares
                       </h3>
                       <p className="text-xs text-[#5c3f42]">
-                        Comunicação direta com a Tia (Educadora Titular), Coordenação e Secretaria Geral
+                        Comunicação direta com a Tia (Educadora Titular), Direcção Pedagógica e Direcção Geral
                       </p>
                     </div>
 
@@ -2263,8 +2263,8 @@ export default function GuardianSchoolDashboard({
                               }`}
                             >
                               {auth.status === 'Aprovado'
-                                ? 'Aprovado pela Direção'
-                                : 'Aguarda Validação da Direção'}
+                                ? 'Aprovado pela Direcção Geral'
+                                : 'Aguarda Validação da Direcção Geral'}
                             </span>
                           </div>
                         ))}

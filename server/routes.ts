@@ -13,8 +13,13 @@ import {
 import {
   formatEducatorNameServer,
   hashPassword,
+  hashProvisionalPassword,
+  isProvisionalPasswordHash,
   requireAuth,
+  requireDirectionScope,
+  requirePasswordChangeAuth,
   requireRole,
+  resolveDirectionScope,
   signSessionToken,
   verifyPassword
 } from './auth.ts';
@@ -23,11 +28,13 @@ import {
   alterFactPlusDocument,
   createFactPlusDocument,
   isFactPlusConfigured,
-  resolveFactPlusApiUrl,
+  listFactPlusDocuments,
+  parseFactPlusImportFile,
   runLocalFiscalValidation,
+  sendFactPlusDocument,
   viewFactPlusDocument
 } from './factplus.ts';
-import type { FactPlusDocType } from './factplus.ts';
+import type { FactPlusDocType, FactPlusParsedDocument } from './factplus.ts';
 import {
   dispatchGuardianInvoiceNotification,
   ensureVapidKeysInDb,
@@ -100,6 +107,74 @@ function stripAnnouncementAttachmentData<T extends Record<string, unknown>>(row:
   if (!row || typeof row !== 'object') return row;
   const { attachment_data: _omitted, ...rest } = row;
   return rest;
+}
+
+const DEFAULT_PORTAL_PASSWORD_CONFIG_KEY = 'default_first_login_password';
+let cachedDefaultPortalPassword: string | null = null;
+
+function generateReadableDefaultPassword(): string {
+  const digits = crypto.randomInt(100000, 999999);
+  return `Mayelin@${digits}`;
+}
+
+async function ensureDefaultPortalPassword(
+  supabase?: ReturnType<typeof getSupabaseClient>,
+  options: { rotate?: boolean } = {}
+): Promise<{ password: string; source: 'env' | 'database' | 'memory'; lockedByEnv: boolean }> {
+  const envPwd = process.env.DEFAULT_PORTAL_PASSWORD?.trim();
+  if (envPwd && envPwd.length >= 8) {
+    cachedDefaultPortalPassword = envPwd;
+    return { password: envPwd, source: 'env', lockedByEnv: true };
+  }
+
+  if (!options.rotate && cachedDefaultPortalPassword) {
+    return { password: cachedDefaultPortalPassword, source: 'memory', lockedByEnv: false };
+  }
+
+  if (supabase && !options.rotate) {
+    try {
+      const { data: existing, error } = await supabase
+        .from('portal_config')
+        .select('value')
+        .eq('key', DEFAULT_PORTAL_PASSWORD_CONFIG_KEY)
+        .maybeSingle();
+
+      if (!error) {
+        const storedPwd = (existing?.value as { password?: unknown } | null)?.password;
+        if (typeof storedPwd === 'string' && storedPwd.length >= 8) {
+          cachedDefaultPortalPassword = storedPwd;
+          return { password: storedPwd, source: 'database', lockedByEnv: false };
+        }
+      }
+    } catch {
+      // Fall back to generating below
+    }
+  }
+
+  const nextPassword = generateReadableDefaultPassword();
+  cachedDefaultPortalPassword = nextPassword;
+
+  if (supabase) {
+    try {
+      const { error } = await supabase.from('portal_config').upsert(
+        {
+          key: DEFAULT_PORTAL_PASSWORD_CONFIG_KEY,
+          value: {
+            password: nextPassword,
+            updatedAt: new Date().toISOString()
+          }
+        },
+        { onConflict: 'key' }
+      );
+      if (!error) {
+        return { password: nextPassword, source: 'database', lockedByEnv: false };
+      }
+    } catch {
+      // Return memory-backed fallback if portal_config is not created yet
+    }
+  }
+
+  return { password: nextPassword, source: 'memory', lockedByEnv: false };
 }
 
 export function createApiRouter(): Router {
@@ -220,16 +295,16 @@ export function createApiRouter(): Router {
           email: cleanEmail,
           password_hash: passwordHash,
           role: 'admin',
-          title: 'Direção & Secretaria Geral',
+          title: 'Direcção Geral & Conselho Executivo',
           avatar_letter: cleanName.charAt(0).toUpperCase(),
           nif: typeof nif === 'string' && nif.trim() ? nif.trim() : null,
-          access_level: 'Super Admin',
-          department: 'Secretaria e Conselho Executivo',
+          access_level: 'Direcção Geral',
+          department: 'Direcção Geral & Administração',
           two_factor_enabled: true,
           status: 'Ativo',
           last_access: 'Sessão Ativa Agora'
         })
-        .select('id, name, email, role, title, avatar_letter, nif')
+        .select('id, name, email, role, title, access_level, department, avatar_letter, nif')
         .single();
 
       if (insertError) throw insertError;
@@ -239,6 +314,7 @@ export function createApiRouter(): Router {
         name: created.name,
         email: created.email,
         role: created.role,
+        directionScope: resolveDirectionScope(created),
         title: created.title,
         avatarLetter: created.avatar_letter,
         nif: created.nif || undefined
@@ -266,7 +342,7 @@ export function createApiRouter(): Router {
       const isEmail = cleanIdentifier.includes('@');
       const query = supabase
         .from('portal_users')
-        .select('id, name, email, password_hash, role, title, avatar_letter, nif, status');
+        .select('id, name, email, password_hash, role, title, access_level, department, avatar_letter, nif, status');
 
       const { data: userRow, error } = isEmail
         ? await query.eq('email', cleanIdentifier).maybeSingle()
@@ -280,7 +356,7 @@ export function createApiRouter(): Router {
       }
 
       if (userRow.status !== 'Ativo') {
-        res.status(403).json({ error: 'Este acesso encontra-se temporariamente suspenso pela Direção.' });
+        res.status(403).json({ error: 'Este acesso encontra-se temporariamente suspenso pela Direcção Geral.' });
         return;
       }
 
@@ -288,17 +364,22 @@ export function createApiRouter(): Router {
         const requestedRole = normalizeRoleInput(role);
         if (userRow.role !== requestedRole) {
           res.status(403).json({
-            error: `Esta conta pertence ao perfil "${userRow.role === 'admin' ? 'Administração' : userRow.role === 'educador' ? 'Educadora (Tia)' : 'Pais / Encarregados'}". Selecione o separador correspondente.`
+            error: `Esta conta pertence ao perfil "${userRow.role === 'admin' ? 'Direcção' : userRow.role === 'educador' ? 'Educadora (Tia)' : 'Pais / Encarregados'}". Selecione o separador correspondente.`
           });
           return;
         }
       }
 
+      const requiresPasswordChange = isProvisionalPasswordHash(userRow.password_hash);
       const displayName = userRow.role === 'educador' ? formatEducatorNameServer(userRow.name) : userRow.name;
 
       await supabase
         .from('portal_users')
-        .update({ last_access: `Hoje, ${new Date().toLocaleTimeString('pt-PT', { hour: '2-digit', minute: '2-digit' })}` })
+        .update({
+          last_access: requiresPasswordChange
+            ? '1.º Acesso (Aguarda nova palavra-passe)'
+            : `Hoje, ${new Date().toLocaleTimeString('pt-PT', { hour: '2-digit', minute: '2-digit' })}`
+        })
         .eq('id', userRow.id);
 
       const sessionUser: SessionUser = {
@@ -306,19 +387,97 @@ export function createApiRouter(): Router {
         name: displayName,
         email: userRow.email,
         role: userRow.role,
+        directionScope: resolveDirectionScope(userRow),
         title: userRow.title,
         avatarLetter: userRow.avatar_letter,
-        nif: userRow.nif || undefined
+        nif: userRow.nif || undefined,
+        mustChangePassword: requiresPasswordChange
       };
 
-      const token = signSessionToken(sessionUser);
-      res.json({ token, user: sessionUser });
+      // Provisional default passwords only get a short-lived restricted token to update their password
+      const token = signSessionToken(sessionUser, requiresPasswordChange ? 60 * 15 : 60 * 60 * 12);
+      res.json({ token, user: sessionUser, requiresPasswordChange });
     } catch (error) {
       sendDbError(res, error, 'Erro ao autenticar utilizador.');
     }
   });
 
-  router.get('/auth/me', requireAuth, (req: AuthRequest, res) => {
+  // Mandatory password update on first login with provisional/default password
+  router.post('/auth/first-login-password', requirePasswordChangeAuth, async (req: AuthRequest, res) => {
+    const { currentPassword, newPassword } = req.body ?? {};
+    if (typeof currentPassword !== 'string' || !currentPassword) {
+      res.status(400).json({ error: 'Informe a palavra-passe padrão ou provisória atual.' });
+      return;
+    }
+    if (typeof newPassword !== 'string' || newPassword.length < 8) {
+      res.status(400).json({ error: 'A nova palavra-passe deve ter pelo menos 8 caracteres.' });
+      return;
+    }
+
+    try {
+      const supabase = getSupabaseClient();
+      const { data: userRow, error } = await supabase
+        .from('portal_users')
+        .select('id, name, email, password_hash, role, title, access_level, department, avatar_letter, nif, status')
+        .eq('id', req.user!.id)
+        .maybeSingle();
+
+      if (error) throw error;
+      if (!userRow) {
+        res.status(404).json({ error: 'Utilizador não encontrado.' });
+        return;
+      }
+      if (userRow.status !== 'Ativo') {
+        res.status(403).json({ error: 'Este acesso encontra-se temporariamente suspenso pela Direcção Geral.' });
+        return;
+      }
+
+      if (!verifyPassword(currentPassword, userRow.password_hash)) {
+        res.status(401).json({ error: 'A palavra-passe padrão informada está incorreta.' });
+        return;
+      }
+
+      const defaultInfo = await ensureDefaultPortalPassword(supabase);
+      if (newPassword === defaultInfo.password || verifyPassword(newPassword, userRow.password_hash)) {
+        res.status(400).json({
+          error: 'A nova palavra-passe deve ser pessoal e diferente da palavra-passe padrão de primeiro acesso.'
+        });
+        return;
+      }
+
+      const permanentHash = hashPassword(newPassword);
+      const accessLabel = `Hoje, ${new Date().toLocaleTimeString('pt-PT', { hour: '2-digit', minute: '2-digit' })}`;
+      const { error: updateErr } = await supabase
+        .from('portal_users')
+        .update({
+          password_hash: permanentHash,
+          last_access: accessLabel
+        })
+        .eq('id', userRow.id);
+
+      if (updateErr) throw updateErr;
+
+      const displayName = userRow.role === 'educador' ? formatEducatorNameServer(userRow.name) : userRow.name;
+      const sessionUser: SessionUser = {
+        id: userRow.id,
+        name: displayName,
+        email: userRow.email,
+        role: userRow.role,
+        directionScope: resolveDirectionScope(userRow),
+        title: userRow.title,
+        avatarLetter: userRow.avatar_letter,
+        nif: userRow.nif || undefined,
+        mustChangePassword: false
+      };
+
+      const token = signSessionToken(sessionUser);
+      res.json({ token, user: sessionUser, requiresPasswordChange: false });
+    } catch (error) {
+      sendDbError(res, error, 'Erro ao atualizar a palavra-passe no primeiro login.');
+    }
+  });
+
+  router.get('/auth/me', requirePasswordChangeAuth, (req: AuthRequest, res) => {
     res.json({ user: req.user });
   });
 
@@ -412,9 +571,10 @@ export function createApiRouter(): Router {
   // ============================================================================
   // ADMIN WORKSPACE ROUTES
   // ============================================================================
-  router.get('/admin/overview', requireAuth, requireRole(['admin']), async (_req: AuthRequest, res) => {
+  router.get('/admin/overview', requireAuth, requireRole(['admin']), requireDirectionScope(['geral']), async (_req: AuthRequest, res) => {
     try {
       const supabase = getSupabaseClient();
+      ensureVapidKeysInDb(supabase).catch(() => {});
       const [classesRes, financeRes, staffRes, announcementsRes, appointmentsRes, studentsRes, pickupsRes, expensesRes] =
         await Promise.all([
           supabase.from('classrooms').select('*').order('created_at', { ascending: true }),
@@ -462,7 +622,7 @@ export function createApiRouter(): Router {
     }
   });
 
-  router.post('/admin/classrooms', requireAuth, requireRole(['admin']), async (req: AuthRequest, res) => {
+  router.post('/admin/classrooms', requireAuth, requireRole(['admin']), requireDirectionScope(['geral', 'pedagogica']), async (req: AuthRequest, res) => {
     const { name, cycle, capacity, leadTeacher, room, schedule, ratio, subjects } = req.body ?? {};
     if (
       typeof name !== 'string' ||
@@ -506,87 +666,269 @@ export function createApiRouter(): Router {
     }
   });
 
-  router.post('/admin/staff', requireAuth, requireRole(['admin']), async (req: AuthRequest, res) => {
-    const { name, email, password, accessRole, nif, phone } = req.body ?? {};
-    if (
-      typeof name !== 'string' ||
-      !name.trim() ||
-      typeof email !== 'string' ||
-      !email.includes('@') ||
-      typeof password !== 'string' ||
-      password.length < 8
-    ) {
-      res.status(400).json({
-        error: 'Nome, e-mail válido e palavra-passe inicial (mín. 8 caracteres) são obrigatórios.'
-      });
-      return;
-    }
-
+  function resolveStaffRoleMetadata(accessRole: unknown, rawName: string) {
     const isEducadora = accessRole === 'Educadora (Tia)' || accessRole === 'educador';
     const isParent = accessRole === 'Pais' || accessRole === 'pais';
+    const isPedagogica =
+      accessRole === 'Direcção Pedagógica' ||
+      accessRole === 'Direção Pedagógica' ||
+      accessRole === 'pedagogica';
     const portalRole: PortalRole = isEducadora ? 'educador' : isParent ? 'pais' : 'admin';
-    const formattedName = isEducadora ? formatEducatorNameServer(name) : name.trim();
+    const formattedName = isEducadora ? formatEducatorNameServer(rawName) : rawName.trim();
 
     const roleTitle = isEducadora
       ? 'Educadora de Infância (Tia)'
       : isParent
       ? 'Encarregado de Educação'
+      : isPedagogica
+      ? 'Direcção Pedagógica'
       : accessRole === 'Portaria'
       ? 'Agente de Portaria & Segurança'
       : accessRole === 'SPO'
       ? 'Técnico de Psicologia (SPO)'
-      : 'Secretaria Geral & Gestão';
+      : 'Direcção Geral & Administração';
 
     const department = isEducadora
       ? 'Corpo de Educadoras (Tias)'
       : isParent
       ? 'Famílias & Encarregados'
+      : isPedagogica
+      ? 'Direcção Pedagógica & Coordenação Curricular'
       : accessRole === 'Portaria'
       ? 'Operações e Segurança'
       : accessRole === 'SPO'
       ? 'SPO (Serviço de Psicologia e Orientação)'
-      : 'Secretaria e Conselho Executivo';
+      : 'Direcção Geral & Gestão Financeira';
 
     const accessLevel = isEducadora
       ? 'Educadora (Tia)'
       : isParent
       ? 'Encarregado'
+      : isPedagogica
+      ? 'Direcção Pedagógica'
       : accessRole === 'Portaria'
       ? 'Portaria / Segurança'
       : accessRole === 'SPO'
       ? 'SPO (Dados Sensíveis)'
-      : 'Super Admin';
+      : 'Direcção Geral';
+
+    return {
+      isEducadora,
+      portalRole,
+      formattedName,
+      roleTitle,
+      department,
+      accessLevel
+    };
+  }
+
+  router.get('/admin/staff/default-password', requireAuth, requireRole(['admin']), requireDirectionScope(['geral']), async (_req: AuthRequest, res) => {
+    try {
+      const supabase = isSupabaseConfigured() ? getSupabaseClient() : undefined;
+      const info = await ensureDefaultPortalPassword(supabase);
+      res.json({
+        defaultPassword: info.password,
+        source: info.source,
+        lockedByEnv: info.lockedByEnv
+      });
+    } catch (error) {
+      sendDbError(res, error, 'Erro ao obter palavra-passe padrão de primeiro acesso.');
+    }
+  });
+
+  router.post('/admin/staff/default-password/rotate', requireAuth, requireRole(['admin']), requireDirectionScope(['geral']), async (_req: AuthRequest, res) => {
+    try {
+      const supabase = isSupabaseConfigured() ? getSupabaseClient() : undefined;
+      const info = await ensureDefaultPortalPassword(supabase, { rotate: true });
+      res.json({
+        defaultPassword: info.password,
+        source: info.source,
+        lockedByEnv: info.lockedByEnv
+      });
+    } catch (error) {
+      sendDbError(res, error, 'Erro ao gerar nova palavra-passe padrão de primeiro acesso.');
+    }
+  });
+
+  router.post('/admin/staff', requireAuth, requireRole(['admin']), requireDirectionScope(['geral']), async (req: AuthRequest, res) => {
+    const {
+      name,
+      email,
+      password,
+      accessRole,
+      nif,
+      phone,
+      useDefaultPassword,
+      requirePasswordChange
+    } = req.body ?? {};
+    const wantsDefaultPassword = Boolean(useDefaultPassword) || (typeof password !== 'string' || password.length === 0);
+
+    if (
+      typeof name !== 'string' ||
+      !name.trim() ||
+      typeof email !== 'string' ||
+      !email.includes('@') ||
+      (!wantsDefaultPassword && (typeof password !== 'string' || password.length < 8))
+    ) {
+      res.status(400).json({
+        error: 'Nome completo, e-mail válido e palavra-passe (mín. 8 caracteres ou padrão) são obrigatórios.'
+      });
+      return;
+    }
+
+    const meta = resolveStaffRoleMetadata(accessRole, name);
 
     try {
       const supabase = getSupabaseClient();
+      const defaultInfo = await ensureDefaultPortalPassword(supabase);
+      const effectivePassword = wantsDefaultPassword ? defaultInfo.password : String(password);
+      const isProvisional = Boolean(
+        wantsDefaultPassword ||
+          requirePasswordChange ||
+          effectivePassword === defaultInfo.password
+      );
+      const storedHash = isProvisional
+        ? hashProvisionalPassword(effectivePassword)
+        : hashPassword(effectivePassword);
+
       const { data, error } = await supabase
         .from('portal_users')
         .insert({
-          name: formattedName,
+          name: meta.formattedName,
           email: email.trim().toLowerCase(),
-          password_hash: hashPassword(password),
-          role: portalRole,
-          title: roleTitle,
-          avatar_letter: formattedName.charAt(0).toUpperCase(),
+          password_hash: storedHash,
+          role: meta.portalRole,
+          title: meta.roleTitle,
+          avatar_letter: meta.formattedName.charAt(0).toUpperCase(),
           nif: typeof nif === 'string' && nif.trim() ? nif.trim() : null,
           phone: typeof phone === 'string' && phone.trim() ? phone.trim() : null,
-          access_level: accessLevel,
-          department,
+          access_level: meta.accessLevel,
+          department: meta.department,
           two_factor_enabled: true,
           status: 'Ativo',
-          last_access: 'Conta criada (Pronta para login)'
+          last_access: isProvisional
+            ? 'Aguarda 1.º acesso (Palavra-passe padrão)'
+            : 'Conta criada (Pronta para login)'
         })
         .select('id, name, email, role, title, avatar_letter, nif, phone, access_level, department, two_factor_enabled, status, last_access, created_at')
         .single();
 
       if (error) throw error;
-      res.status(201).json({ staff: data });
+      res.status(201).json({
+        staff: data,
+        isProvisional,
+        temporaryPassword:
+          isProvisional && (wantsDefaultPassword || effectivePassword === defaultInfo.password)
+            ? defaultInfo.password
+            : undefined
+      });
     } catch (error) {
       sendDbError(res, error, 'Erro ao cadastrar utilizador.');
     }
   });
 
-  router.patch('/admin/staff/:id/status', requireAuth, requireRole(['admin']), async (req: AuthRequest, res) => {
+  router.patch('/admin/staff/:id', requireAuth, requireRole(['admin']), requireDirectionScope(['geral']), async (req: AuthRequest, res) => {
+    const { id } = req.params;
+    const {
+      name,
+      email,
+      password,
+      accessRole,
+      nif,
+      phone,
+      resetToDefaultPassword,
+      requirePasswordChange
+    } = req.body ?? {};
+
+    if (
+      typeof name !== 'string' ||
+      !name.trim() ||
+      typeof email !== 'string' ||
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())
+    ) {
+      res.status(400).json({ error: 'Nome completo e e-mail válido são obrigatórios.' });
+      return;
+    }
+
+    const wantsDefaultReset = Boolean(resetToDefaultPassword);
+    const trimmedPassword = typeof password === 'string' ? password.trim() : '';
+    if (!wantsDefaultReset && trimmedPassword.length > 0 && trimmedPassword.length < 8) {
+      res.status(400).json({ error: 'A nova palavra-passe deve ter pelo menos 8 caracteres.' });
+      return;
+    }
+
+    const meta = resolveStaffRoleMetadata(accessRole, name);
+
+    if (req.user?.id === id && (meta.portalRole !== 'admin' || meta.accessLevel === 'Direcção Pedagógica')) {
+      res.status(400).json({
+        error: 'Não é possível alterar o seu próprio perfil para fora da Direcção Geral.'
+      });
+      return;
+    }
+
+    if (req.user?.id === id && wantsDefaultReset) {
+      res.status(400).json({
+        error: 'Não é possível repor a sua própria sessão ativa para palavra-passe provisória.'
+      });
+      return;
+    }
+
+    const updates: Record<string, unknown> = {
+      name: meta.formattedName,
+      email: email.trim().toLowerCase(),
+      role: meta.portalRole,
+      title: meta.roleTitle,
+      avatar_letter: meta.formattedName.charAt(0).toUpperCase(),
+      nif: typeof nif === 'string' && nif.trim() ? nif.trim() : null,
+      phone: typeof phone === 'string' && phone.trim() ? phone.trim() : null,
+      access_level: meta.accessLevel,
+      department: meta.department
+    };
+
+    try {
+      const supabase = getSupabaseClient();
+      let isProvisional = false;
+      let temporaryPassword: string | undefined;
+
+      if (wantsDefaultReset) {
+        const defaultInfo = await ensureDefaultPortalPassword(supabase);
+        updates.password_hash = hashProvisionalPassword(defaultInfo.password);
+        updates.last_access = 'Aguarda 1.º acesso (Palavra-passe padrão)';
+        isProvisional = true;
+        temporaryPassword = defaultInfo.password;
+      } else if (trimmedPassword.length >= 8) {
+        const defaultInfo = await ensureDefaultPortalPassword(supabase);
+        isProvisional = Boolean(requirePasswordChange || trimmedPassword === defaultInfo.password);
+        updates.password_hash = isProvisional
+          ? hashProvisionalPassword(trimmedPassword)
+          : hashPassword(trimmedPassword);
+        if (isProvisional) {
+          updates.last_access = 'Aguarda 1.º acesso (Palavra-passe padrão)';
+          if (trimmedPassword === defaultInfo.password) {
+            temporaryPassword = defaultInfo.password;
+          }
+        }
+      }
+
+      const { data, error } = await supabase
+        .from('portal_users')
+        .update(updates)
+        .eq('id', id)
+        .select('id, name, email, role, title, avatar_letter, nif, phone, access_level, department, two_factor_enabled, status, last_access, created_at')
+        .maybeSingle();
+
+      if (error) throw error;
+      if (!data) {
+        res.status(404).json({ error: 'Utilizador não encontrado.' });
+        return;
+      }
+      res.json({ staff: data, isProvisional, temporaryPassword });
+    } catch (error) {
+      sendDbError(res, error, 'Erro ao atualizar dados do utilizador.');
+    }
+  });
+
+  router.patch('/admin/staff/:id/status', requireAuth, requireRole(['admin']), requireDirectionScope(['geral']), async (req: AuthRequest, res) => {
     const { id } = req.params;
     const { status } = req.body ?? {};
     if (!['Ativo', 'Revogado'].includes(status)) {
@@ -614,7 +956,7 @@ export function createApiRouter(): Router {
     }
   });
 
-  router.post('/admin/students', requireAuth, requireRole(['admin']), async (req: AuthRequest, res) => {
+  router.post('/admin/students', requireAuth, requireRole(['admin']), requireDirectionScope(['geral', 'pedagogica']), async (req: AuthRequest, res) => {
     const { name, classroomName, age, responsibleName, guardianEmail, allergies, medications } = req.body ?? {};
     if (
       typeof name !== 'string' ||
@@ -729,7 +1071,7 @@ export function createApiRouter(): Router {
     return maxSeq + 1;
   };
 
-  router.post('/admin/financial', requireAuth, requireRole(['admin']), async (req: AuthRequest, res) => {
+  router.post('/admin/financial', requireAuth, requireRole(['admin']), requireDirectionScope(['geral']), async (req: AuthRequest, res) => {
     const {
       studentId,
       studentName,
@@ -927,7 +1269,7 @@ export function createApiRouter(): Router {
         let fpRef: string | null = null;
         let fpStatus = 'FE Emitida';
         let fpMessage =
-          'Fatura Eletrónica (FE) emitida com pré-validação AGT local. Configure FACTPLUS_API_KEY para certificação online automática.';
+          'Fatura Eletrónica (FE) emitida com pré-validação AGT local. A certificação online fica disponível após ativação no servidor.';
         let fpValid = false;
         let fpMode: 'create' | 'local-check' | 'local-only' = 'local-only';
 
@@ -949,10 +1291,10 @@ export function createApiRouter(): Router {
             fpMessage =
               fpErr instanceof Error
                 ? `Emitida localmente em série FE. A certificação automática FactPlus falhou: ${fpErr.message}`
-                : 'Emitida localmente em série FE. Erro ao comunicar com a API FactPlus.';
+                : 'Emitida localmente em série FE. Erro ao comunicar com o sistema FactPlus.';
           }
         } else {
-          fpStatus = 'FE Local (Aguarda Chave FactPlus)';
+          fpStatus = 'FE Local (Aguarda Ligação FactPlus)';
         }
 
         let schemaColumnWarning = Boolean(agtErr);
@@ -1017,7 +1359,7 @@ export function createApiRouter(): Router {
     }
   });
 
-  router.post('/admin/financial/batch', requireAuth, requireRole(['admin']), async (req: AuthRequest, res) => {
+  router.post('/admin/financial/batch', requireAuth, requireRole(['admin']), requireDirectionScope(['geral']), async (req: AuthRequest, res) => {
     const {
       classroomName,
       studentIds,
@@ -1158,10 +1500,10 @@ export function createApiRouter(): Router {
       if (isElectronic && finalBatchRecords.length > 0) {
         const batchFpStatus = isFactPlusConfigured()
           ? 'FE Emitida (Pronta p/ Certificação)'
-          : 'FE Local (Aguarda Chave FactPlus)';
+          : 'FE Local (Aguarda Ligação FactPlus)';
         const batchFpMessage = isFactPlusConfigured()
           ? 'Emitida em série FE. Clique em "FactPlus" para transmitir individualmente.'
-          : 'Emitida em série FE. Configure FACTPLUS_API_KEY para certificação online.';
+          : 'Emitida em série FE com pré-validação AGT local.';
         const { data: updatedBatchRecords, error: batchFpErr } = await supabase
           .from('financial_records')
           .update({
@@ -1209,7 +1551,7 @@ export function createApiRouter(): Router {
     }
   });
 
-  router.patch('/admin/financial/:id/status', requireAuth, requireRole(['admin']), async (req: AuthRequest, res) => {
+  router.patch('/admin/financial/:id/status', requireAuth, requireRole(['admin']), requireDirectionScope(['geral']), async (req: AuthRequest, res) => {
     const { id } = req.params;
     const { status } = req.body ?? {};
     if (!['Liquidado', 'Pendente', 'Aviso Enviado'].includes(status)) {
@@ -1270,7 +1612,7 @@ export function createApiRouter(): Router {
     'Outros Custos'
   ] as const;
 
-  router.post('/admin/expenses', requireAuth, requireRole(['admin']), async (req: AuthRequest, res) => {
+  router.post('/admin/expenses', requireAuth, requireRole(['admin']), requireDirectionScope(['geral']), async (req: AuthRequest, res) => {
     const { category, description, supplierName, supplierNif, amount, paymentMethod, expenseDate, status, notes } =
       req.body ?? {};
 
@@ -1356,7 +1698,7 @@ export function createApiRouter(): Router {
     }
   });
 
-  router.patch('/admin/expenses/:id/status', requireAuth, requireRole(['admin']), async (req: AuthRequest, res) => {
+  router.patch('/admin/expenses/:id/status', requireAuth, requireRole(['admin']), requireDirectionScope(['geral']), async (req: AuthRequest, res) => {
     const { id } = req.params;
     const { status } = req.body ?? {};
     if (!['Pago', 'Agendado', 'Pendente'].includes(status)) {
@@ -1380,7 +1722,7 @@ export function createApiRouter(): Router {
     }
   });
 
-  router.delete('/admin/expenses/:id', requireAuth, requireRole(['admin']), async (req: AuthRequest, res) => {
+  router.delete('/admin/expenses/:id', requireAuth, requireRole(['admin']), requireDirectionScope(['geral']), async (req: AuthRequest, res) => {
     const { id } = req.params;
     try {
       const supabase = getSupabaseClient();
@@ -1395,20 +1737,13 @@ export function createApiRouter(): Router {
   // ============================================================================
   // FACTPLUS API INTEGRATION (SERVER-SIDE ONLY)
   // ============================================================================
-  router.get('/admin/factplus/status', requireAuth, requireRole(['admin']), (_req, res) => {
-    let apiUrl = 'https://api.factplus.co.ao';
-    try {
-      apiUrl = resolveFactPlusApiUrl();
-    } catch {
-      // Keep default display value if custom URL fails validation
-    }
+  router.get('/admin/factplus/status', requireAuth, requireRole(['admin']), requireDirectionScope(['geral']), (_req, res) => {
     res.json({
-      configured: isFactPlusConfigured(),
-      apiUrl
+      configured: isFactPlusConfigured()
     });
   });
 
-  router.post('/admin/financial/:id/validate-factplus', requireAuth, requireRole(['admin']), async (req: AuthRequest, res) => {
+  router.post('/admin/financial/:id/validate-factplus', requireAuth, requireRole(['admin']), requireDirectionScope(['geral']), async (req: AuthRequest, res) => {
     const { id } = req.params;
     const body = (req.body ?? {}) as { reference?: string; docType?: string };
     const explicitDocType: FactPlusDocType | null =
@@ -1471,9 +1806,9 @@ export function createApiRouter(): Router {
           configured: false,
           mode: 'local-only',
           reference: record.factplus_reference ?? null,
-          factplusStatus: 'API Não Configurada',
+          factplusStatus: 'Ligação Online Pendente',
           message:
-            'Pré-validação AGT concluída com sucesso. Para certificação online na FactPlus, configure FACTPLUS_API_KEY nas variáveis secretas do servidor.',
+            'Pré-validação AGT concluída com sucesso. A certificação online automática aguarda ativação no servidor.',
           checks: localValidation.checks,
           record
         });
@@ -1569,7 +1904,7 @@ export function createApiRouter(): Router {
     }
   });
 
-  router.post('/admin/financial/:id/cancel-factplus', requireAuth, requireRole(['admin']), async (req: AuthRequest, res) => {
+  router.post('/admin/financial/:id/cancel-factplus', requireAuth, requireRole(['admin']), requireDirectionScope(['geral']), async (req: AuthRequest, res) => {
     const { id } = req.params;
     const { reason } = (req.body ?? {}) as { reason?: string };
     const cleanReason =
@@ -1653,7 +1988,7 @@ export function createApiRouter(): Router {
     }
   });
 
-  router.post('/admin/factplus/verify-reference', requireAuth, requireRole(['admin']), async (req: AuthRequest, res) => {
+  router.post('/admin/factplus/verify-reference', requireAuth, requireRole(['admin']), requireDirectionScope(['geral']), async (req: AuthRequest, res) => {
     const { reference, docType, financialRecordId } = (req.body ?? {}) as {
       reference?: string;
       docType?: string;
@@ -1667,7 +2002,7 @@ export function createApiRouter(): Router {
 
     if (!isFactPlusConfigured()) {
       res.status(503).json({
-        error: 'FACTPLUS_API_KEY não está configurada nas variáveis secretas do servidor.'
+        error: 'A consulta online de referências na FactPlus ainda não está ativa no servidor.'
       });
       return;
     }
@@ -1717,7 +2052,469 @@ export function createApiRouter(): Router {
     }
   });
 
-  router.post('/admin/announcements', requireAuth, requireRole(['admin']), async (req: AuthRequest, res) => {
+  // Helper: annotate FactPlus import candidates with duplicate flags and student auto-matching
+  async function enrichFactPlusImportCandidates(
+    supabase: ReturnType<typeof getSupabaseClient>,
+    docs: FactPlusParsedDocument[]
+  ) {
+    const [existingRes, studentsRes, usersRes] = await Promise.all([
+      supabase.from('financial_records').select('invoice_number, factplus_reference'),
+      supabase.from('students').select('id, name, classroom_name, responsible_name, guardian_user_id'),
+      supabase.from('portal_users').select('id, nif, email')
+    ]);
+
+    const existingInvNums = new Set<string>();
+    const existingFpRefs = new Set<string>();
+    for (const r of existingRes.data ?? []) {
+      if (r.invoice_number) existingInvNums.add(String(r.invoice_number).trim().toLowerCase());
+      if (r.factplus_reference) existingFpRefs.add(String(r.factplus_reference).trim().toLowerCase());
+    }
+
+    const nifByGuardianId = new Map<string, string>();
+    const emailByGuardianId = new Map<string, string>();
+    for (const u of usersRes.data ?? []) {
+      if (u.id && u.nif) nifByGuardianId.set(u.id, String(u.nif).replace(/\s+/g, ''));
+      if (u.id && u.email) emailByGuardianId.set(u.id, String(u.email).trim().toLowerCase());
+    }
+
+    const students = studentsRes.data ?? [];
+    const norm = (s: string) =>
+      s
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .trim();
+
+    return docs.map((doc) => {
+      const invKey = doc.invoiceNumber.trim().toLowerCase();
+      const refKey = (doc.factplusReference || '').trim().toLowerCase();
+      const alreadyExists =
+        existingInvNums.has(invKey) || (Boolean(refKey) && existingFpRefs.has(refKey));
+
+      let matchedStudent = null as (typeof students)[number] | null;
+      if (doc.nif && doc.nif !== '999999999') {
+        matchedStudent =
+          students.find(
+            (st) => st.guardian_user_id && nifByGuardianId.get(st.guardian_user_id) === doc.nif
+          ) || null;
+      }
+      if (!matchedStudent && doc.clientEmail) {
+        const cleanEmail = doc.clientEmail.trim().toLowerCase();
+        matchedStudent =
+          students.find(
+            (st) => st.guardian_user_id && emailByGuardianId.get(st.guardian_user_id) === cleanEmail
+          ) || null;
+      }
+      if (!matchedStudent) {
+        const gNorm = norm(doc.guardianName);
+        const sNorm = norm(doc.studentName);
+        matchedStudent =
+          students.find((st) => {
+            const stResp = norm(st.responsible_name || '');
+            const stName = norm(st.name || '');
+            return (
+              (gNorm.length >= 4 && (stResp.includes(gNorm) || gNorm.includes(stResp))) ||
+              (sNorm.length >= 4 && (stName.includes(sNorm) || sNorm.includes(stName)))
+            );
+          }) || null;
+      }
+
+      return {
+        ...doc,
+        alreadyExists,
+        matchedStudentId: matchedStudent?.id ?? null,
+        matchedStudentName: matchedStudent?.name ?? null,
+        matchedClassGroup: matchedStudent?.classroom_name ?? null
+      };
+    });
+  }
+
+  router.post('/admin/factplus/fetch-documents', requireAuth, requireRole(['admin']), requireDirectionScope(['geral']), async (req: AuthRequest, res) => {
+    const { docTypes } = (req.body ?? {}) as { docTypes?: unknown };
+    const allowedTypes: FactPlusDocType[] = ['factura', 'factura-recibo', 'proforma', 'nota-credito', 'nota-debito'];
+    const requestedTypes: FactPlusDocType[] = Array.isArray(docTypes)
+      ? docTypes.filter((t): t is FactPlusDocType => typeof t === 'string' && allowedTypes.includes(t as FactPlusDocType))
+      : [];
+    const targetTypes: FactPlusDocType[] =
+      requestedTypes.length > 0 ? requestedTypes : ['factura', 'factura-recibo', 'proforma'];
+
+    if (!isFactPlusConfigured()) {
+      res.json({
+        configured: false,
+        documents: [],
+        warnings: [
+          'A sincronização online direta com a FactPlus ainda não está ativa no servidor. Pode importar faturas agora através de um ficheiro SAF-T (AO) XML ou CSV exportado da FactPlus.'
+        ]
+      });
+      return;
+    }
+
+    try {
+      const supabase = getSupabaseClient();
+      const collected: FactPlusParsedDocument[] = [];
+      const warnings: string[] = [];
+
+      for (const dt of targetTypes) {
+        try {
+          const result = await listFactPlusDocuments(dt);
+          if (result.documents.length > 0) {
+            collected.push(...result.documents);
+          } else if (!result.success && result.message) {
+            warnings.push(`${dt}: ${result.message}`);
+          }
+        } catch (err) {
+          warnings.push(
+            `${dt}: ${err instanceof Error ? err.message : 'Não foi possível consultar este tipo de documento.'}`
+          );
+        }
+      }
+
+      const enriched = await enrichFactPlusImportCandidates(supabase, collected);
+      res.json({
+        configured: true,
+        documents: enriched,
+        warnings
+      });
+    } catch (error) {
+      sendDbError(res, error, 'Erro ao consultar documentos na FactPlus.');
+    }
+  });
+
+  router.post('/admin/factplus/parse-import-file', requireAuth, requireRole(['admin']), requireDirectionScope(['geral']), async (req: AuthRequest, res) => {
+    const { filename, content } = (req.body ?? {}) as { filename?: unknown; content?: unknown };
+    if (typeof filename !== 'string' || !filename.trim() || typeof content !== 'string' || !content.trim()) {
+      res.status(400).json({ error: 'Selecione um ficheiro SAF-T (AO) XML ou CSV exportado da FactPlus.' });
+      return;
+    }
+    if (content.length > 5_500_000) {
+      res.status(400).json({ error: 'O ficheiro excede o limite máximo permitido de 5 MB.' });
+      return;
+    }
+
+    try {
+      const parsed = parseFactPlusImportFile(filename.trim(), content);
+      const supabase = getSupabaseClient();
+      const enriched = await enrichFactPlusImportCandidates(supabase, parsed.documents);
+
+      res.json({
+        source: parsed.source,
+        totalParsed: enriched.length,
+        documents: enriched
+      });
+    } catch (error) {
+      res.status(400).json({
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Não foi possível interpretar o ficheiro FactPlus enviado.'
+      });
+    }
+  });
+
+  router.post('/admin/factplus/import-documents', requireAuth, requireRole(['admin']), requireDirectionScope(['geral']), async (req: AuthRequest, res) => {
+    const { documents, notifyParents } = (req.body ?? {}) as {
+      documents?: unknown;
+      notifyParents?: boolean;
+    };
+
+    if (!Array.isArray(documents) || documents.length === 0) {
+      res.status(400).json({ error: 'Selecione pelo menos um documento da FactPlus para importar.' });
+      return;
+    }
+    if (documents.length > 500) {
+      res.status(400).json({ error: 'O limite máximo por importação é de 500 documentos.' });
+      return;
+    }
+
+    try {
+      const supabase = getSupabaseClient();
+      const [existingRes, studentsRes] = await Promise.all([
+        supabase.from('financial_records').select('invoice_number, factplus_reference'),
+        supabase.from('students').select('id, name, classroom_name, responsible_name, guardian_user_id')
+      ]);
+
+      if (existingRes.error) throw existingRes.error;
+      if (studentsRes.error) throw studentsRes.error;
+
+      const existingInvNums = new Set<string>();
+      const existingFpRefs = new Set<string>();
+      for (const r of existingRes.data ?? []) {
+        if (r.invoice_number) existingInvNums.add(String(r.invoice_number).trim().toLowerCase());
+        if (r.factplus_reference) existingFpRefs.add(String(r.factplus_reference).trim().toLowerCase());
+      }
+
+      const studentById = new Map<string, (typeof studentsRes.data)[number]>();
+      for (const st of studentsRes.data ?? []) {
+        studentById.set(st.id, st);
+      }
+
+      const importedRecords: Array<Record<string, unknown>> = [];
+      let skippedCount = 0;
+      let schemaColumnWarning = false;
+      const affectedStudentIds = new Set<string>();
+
+      for (const rawDoc of documents) {
+        if (!rawDoc || typeof rawDoc !== 'object') {
+          skippedCount += 1;
+          continue;
+        }
+        const doc = rawDoc as Record<string, unknown>;
+        const invoiceNumber = typeof doc.invoiceNumber === 'string' ? doc.invoiceNumber.trim() : '';
+        const factplusReference =
+          typeof doc.factplusReference === 'string' && doc.factplusReference.trim()
+            ? doc.factplusReference.trim()
+            : null;
+        const amount = Number(doc.amount);
+        if (!invoiceNumber || !Number.isFinite(amount) || amount <= 0) {
+          skippedCount += 1;
+          continue;
+        }
+
+        const invKey = invoiceNumber.toLowerCase();
+        const refKey = (factplusReference || '').toLowerCase();
+        if (existingInvNums.has(invKey) || (Boolean(refKey) && existingFpRefs.has(refKey))) {
+          skippedCount += 1;
+          continue;
+        }
+
+        const linkedStudentId =
+          typeof doc.studentId === 'string' && studentById.has(doc.studentId.trim())
+            ? doc.studentId.trim()
+            : null;
+        const linkedStudent = linkedStudentId ? studentById.get(linkedStudentId) : null;
+
+        const studentName =
+          linkedStudent?.name ||
+          (typeof doc.studentName === 'string' && doc.studentName.trim()) ||
+          (typeof doc.guardianName === 'string' && doc.guardianName.trim()) ||
+          'Aluno FactPlus';
+        const guardianName =
+          (typeof doc.guardianName === 'string' && doc.guardianName.trim()) ||
+          linkedStudent?.responsible_name ||
+          'Encarregado de Educação';
+        const classGroup =
+          linkedStudent?.classroom_name ||
+          (typeof doc.classGroup === 'string' && doc.classGroup.trim()) ||
+          'Importado FactPlus';
+        const guardianUserId = linkedStudent?.guardian_user_id || null;
+
+        const rawNif = typeof doc.nif === 'string' ? doc.nif.replace(/\s+/g, '') : '999999999';
+        const cleanNif = /^(999999999|\d{9,10})$/.test(rawNif) ? rawNif : '999999999';
+        const resolvedStatus: 'Liquidado' | 'Pendente' | 'Aviso Enviado' =
+          doc.status === 'Liquidado' || doc.status === 'Aviso Enviado' ? doc.status : 'Pendente';
+        const dueDate = formatDatePtDisplay(
+          typeof doc.dueDate === 'string' ? doc.dueDate : typeof doc.issueDate === 'string' ? doc.issueDate : undefined
+        );
+
+        const { data: inserted, error: insertErr } = await supabase
+          .from('financial_records')
+          .insert({
+            student_id: linkedStudentId,
+            guardian_user_id: guardianUserId,
+            student_name: studentName,
+            guardian_name: guardianName,
+            nif: cleanNif,
+            class_group: classGroup,
+            description:
+              typeof doc.description === 'string' && doc.description.trim()
+                ? doc.description.trim().slice(0, 240)
+                : 'Mensalidade Escolar (FactPlus)',
+            amount,
+            payment_method:
+              typeof doc.paymentMethod === 'string' && doc.paymentMethod.trim()
+                ? doc.paymentMethod.trim()
+                : 'FactPlus / AGT',
+            status: resolvedStatus,
+            invoice_number: invoiceNumber,
+            due_date: dueDate,
+            paid_date: resolvedStatus === 'Liquidado' ? formatDatePtDisplay(typeof doc.issueDate === 'string' ? doc.issueDate : undefined) : null
+          })
+          .select('*')
+          .single();
+
+        if (insertErr) {
+          const errCode = (insertErr as { code?: string }).code;
+          if (errCode === '23505') {
+            skippedCount += 1;
+            continue;
+          }
+          throw insertErr;
+        }
+
+        existingInvNums.add(invKey);
+        if (refKey) existingFpRefs.add(refKey);
+        if (linkedStudentId) affectedStudentIds.add(linkedStudentId);
+
+        const taxRateVal =
+          doc.taxRate !== undefined && [0, 5, 7, 14].includes(Number(doc.taxRate)) ? Number(doc.taxRate) : 0;
+        const qtyVal =
+          doc.quantity !== undefined && Number.isFinite(Number(doc.quantity)) && Number(doc.quantity) > 0
+            ? Number(doc.quantity)
+            : 1;
+        const unitPriceVal =
+          doc.unitPrice !== undefined && Number.isFinite(Number(doc.unitPrice)) && Number(doc.unitPrice) > 0
+            ? Number(doc.unitPrice)
+            : Number((amount / (qtyVal * (1 + taxRateVal / 100))).toFixed(2));
+        const fpStatusLabel =
+          typeof doc.factplusStatus === 'string' && doc.factplusStatus.trim()
+            ? doc.factplusStatus.trim()
+            : 'Importada FactPlus';
+        const fpMessage =
+          typeof doc.observation === 'string' && doc.observation.trim()
+            ? doc.observation.trim()
+            : `Documento importado do sistema FactPlus (${invoiceNumber}).`;
+
+        const extendedUpdate = {
+          factplus_reference: factplusReference,
+          factplus_status: fpStatusLabel,
+          factplus_validated_at: new Date().toISOString(),
+          factplus_message: fpMessage,
+          tax_rate: taxRateVal,
+          tax_exemption_code: taxRateVal === 0 ? String(doc.taxExemptionCode || 'M10') : null,
+          currency: doc.currency === 'USD' || doc.currency === 'EUR' ? doc.currency : 'AOA',
+          client_address:
+            typeof doc.clientAddress === 'string' && doc.clientAddress.trim()
+              ? doc.clientAddress.trim()
+              : 'Luanda, Angola',
+          client_city:
+            typeof doc.clientCity === 'string' && doc.clientCity.trim() ? doc.clientCity.trim() : 'Luanda',
+          item_code:
+            typeof doc.itemCode === 'string' && doc.itemCode.trim() ? doc.itemCode.trim().slice(0, 40) : 'PROP-EDU',
+          quantity: qtyVal,
+          unit_price: unitPriceVal,
+          retention_rate: 0,
+          factplus_doc_type:
+            typeof doc.docType === 'string' && doc.docType.trim() ? doc.docType.trim() : 'factura',
+          factplus_observation: fpMessage
+        };
+
+        const { data: updatedRec, error: extErr } = await supabase
+          .from('financial_records')
+          .update(extendedUpdate)
+          .eq('id', inserted.id)
+          .select('*')
+          .maybeSingle();
+
+        let finalRec = inserted;
+        if (extErr) {
+          const errCode = (extErr as { code?: string }).code;
+          if (errCode === '42703' || errCode === 'PGRST204') {
+            schemaColumnWarning = true;
+            finalRec = { ...inserted, ...extendedUpdate };
+          }
+        } else if (updatedRec) {
+          finalRec = updatedRec;
+        }
+
+        importedRecords.push(finalRec);
+
+        if (notifyParents && finalRec.guardian_user_id) {
+          await dispatchGuardianInvoiceNotification({
+            supabase,
+            record: finalRec,
+            eventType: 'invoice_created',
+            title: `Fatura sincronizada (${finalRec.invoice_number})`,
+            body: `${finalRec.student_name} · ${finalRec.description} — Kz ${Number(finalRec.amount || 0).toLocaleString('pt-PT')}`
+          });
+        }
+      }
+
+      for (const stId of affectedStudentIds) {
+        await syncStudentFinancialStatus(supabase, stId);
+      }
+
+      res.status(201).json({
+        importedCount: importedRecords.length,
+        skippedCount,
+        schemaColumnWarning,
+        records: importedRecords
+      });
+    } catch (error) {
+      sendDbError(res, error, 'Erro ao importar faturas da FactPlus.');
+    }
+  });
+
+  router.post('/admin/financial/:id/send-factplus', requireAuth, requireRole(['admin']), requireDirectionScope(['geral']), async (req: AuthRequest, res) => {
+    const { id } = req.params;
+    const { email, subject, message } = (req.body ?? {}) as {
+      email?: string;
+      subject?: string;
+      message?: string;
+    };
+
+    if (!isFactPlusConfigured()) {
+      res.status(503).json({
+        error: 'O envio por e-mail via FactPlus aguarda ativação no servidor.'
+      });
+      return;
+    }
+
+    try {
+      const supabase = getSupabaseClient();
+      const { data: record, error: fetchError } = await supabase
+        .from('financial_records')
+        .select('*')
+        .eq('id', id)
+        .maybeSingle();
+
+      if (fetchError) throw fetchError;
+      if (!record) {
+        res.status(404).json({ error: 'Fatura não encontrada.' });
+        return;
+      }
+      if (!record.factplus_reference) {
+        res.status(400).json({ error: 'Esta fatura ainda não possui referência certificada na FactPlus.' });
+        return;
+      }
+
+      let targetEmail =
+        typeof email === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())
+          ? email.trim()
+          : '';
+      if (!targetEmail && record.guardian_user_id) {
+        const { data: guardianUser } = await supabase
+          .from('portal_users')
+          .select('email')
+          .eq('id', record.guardian_user_id)
+          .maybeSingle();
+        if (guardianUser?.email) targetEmail = guardianUser.email;
+      }
+
+      if (!targetEmail) {
+        res.status(400).json({ error: 'Informe um endereço de e-mail válido do encarregado para envio.' });
+        return;
+      }
+
+      const docType: 'factura' | 'factura-recibo' =
+        record.factplus_doc_type === 'factura-recibo' || String(record.invoice_number).startsWith('FR')
+          ? 'factura-recibo'
+          : 'factura';
+
+      const sendRes = await sendFactPlusDocument(String(record.factplus_reference), docType, {
+        address: targetEmail,
+        subject:
+          typeof subject === 'string' && subject.trim()
+            ? subject.trim().slice(0, 140)
+            : `Fatura ${record.invoice_number} — Jardim Escola da Mayelin`,
+        message:
+          typeof message === 'string' && message.trim()
+            ? message.trim().slice(0, 500)
+            : `Caro(a) ${record.guardian_name}, enviamos em anexo a fatura ${record.invoice_number} referente a ${record.student_name} (${record.description}).`
+      });
+
+      if (!sendRes.success) {
+        res.status(400).json({ error: sendRes.message });
+        return;
+      }
+
+      res.json({ ok: true, message: sendRes.message });
+    } catch (error) {
+      const errMsg = error instanceof Error ? error.message : 'Erro ao enviar fatura pela FactPlus.';
+      res.status(502).json({ error: errMsg });
+    }
+  });
+
+  router.post('/admin/announcements', requireAuth, requireRole(['admin']), requireDirectionScope(['geral', 'pedagogica']), async (req: AuthRequest, res) => {
     const { title, content, channels, target, priority, authorizationsRequired, attachment } = req.body ?? {};
     let parsedAttachment: ReturnType<typeof parseValidatedAnnouncementAttachment> = null;
     try {
@@ -1743,6 +2540,9 @@ export function createApiRouter(): Router {
       const supabase = getSupabaseClient();
       const { count: studentCount } = await supabase.from('students').select('id', { count: 'exact', head: true });
       const totalRecipients = studentCount || 0;
+      const scopeLabel =
+        req.user?.directionScope === 'pedagogica' ? 'Direcção Pedagógica' : 'Direcção Geral';
+      const authorLabel = req.user?.name ? `${req.user.name} (${scopeLabel})` : scopeLabel;
 
       const basePayload = {
         title: trimmedTitle,
@@ -1750,7 +2550,7 @@ export function createApiRouter(): Router {
         channels: Array.isArray(channels) && channels.length > 0 ? channels.map(String) : ['App Push', 'E-mail'],
         target: ['todos', 'pais', 'educadoras', 'professores'].includes(target) ? target : 'todos',
         priority: ['normal', 'importante', 'urgente'].includes(priority) ? priority : 'normal',
-        author: req.user?.name || 'Direção Geral',
+        author: authorLabel,
         open_rate: 100,
         recipient_count: totalRecipients,
         authorizations_required: Boolean(authorizationsRequired),
@@ -1845,7 +2645,7 @@ export function createApiRouter(): Router {
     }
   });
 
-  router.patch('/admin/appointments/:id', requireAuth, requireRole(['admin']), async (req: AuthRequest, res) => {
+  router.patch('/admin/appointments/:id', requireAuth, requireRole(['admin']), requireDirectionScope(['geral']), async (req: AuthRequest, res) => {
     const { id } = req.params;
     const { status, notes } = req.body ?? {};
     try {
@@ -1868,7 +2668,7 @@ export function createApiRouter(): Router {
     }
   });
 
-  router.patch('/admin/authorizations/:id', requireAuth, requireRole(['admin']), async (req: AuthRequest, res) => {
+  router.patch('/admin/authorizations/:id', requireAuth, requireRole(['admin']), requireDirectionScope(['geral']), async (req: AuthRequest, res) => {
     const { id } = req.params;
     const { status } = req.body ?? {};
     if (!['Aprovado', 'Pendente'].includes(status)) {
@@ -1889,6 +2689,54 @@ export function createApiRouter(): Router {
       res.json({ authorization: data });
     } catch (error) {
       sendDbError(res, error, 'Erro ao atualizar autorização de retirada.');
+    }
+  });
+
+  // ============================================================================
+  // DIRECÇÃO PEDAGÓGICA WORKSPACE ROUTES (ISOLADO DE FINANÇAS E CREDENCIAIS)
+  // ============================================================================
+  router.get('/pedagogica/overview', requireAuth, requireRole(['admin']), requireDirectionScope(['pedagogica']), async (_req: AuthRequest, res) => {
+    const today = new Date().toISOString().split('T')[0];
+
+    try {
+      const supabase = getSupabaseClient();
+      const [classesRes, studentsRes, staffRes, attendanceRes, obsRes, lessonsRes, incidentsRes, announcementsRes] =
+        await Promise.all([
+          supabase.from('classrooms').select('*').order('created_at', { ascending: true }),
+          supabase.from('students').select('*').order('student_number', { ascending: true }),
+          supabase
+            .from('portal_users')
+            .select('id, name, email, role, title, avatar_letter, nif, phone, access_level, department, two_factor_enabled, status, last_access, created_at')
+            .order('created_at', { ascending: false }),
+          supabase.from('attendance_records').select('*').eq('attendance_date', today),
+          supabase.from('child_observations').select('*').order('created_at', { ascending: false }),
+          supabase.from('lesson_plans').select('*').order('created_at', { ascending: false }),
+          supabase.from('pedagogical_incidents').select('*').order('created_at', { ascending: false }),
+          supabase.from('announcements').select('*').order('created_at', { ascending: false })
+        ]);
+
+      for (const r of [classesRes, studentsRes, staffRes, attendanceRes, obsRes, lessonsRes, incidentsRes, announcementsRes]) {
+        if (r.error) throw r.error;
+      }
+
+      const pedagogicalTeam = (staffRes.data ?? []).filter((member) => {
+        if (member.role === 'educador') return true;
+        const level = `${member.access_level || ''} ${member.department || ''}`.toLowerCase();
+        return level.includes('pedagóg') || level.includes('pedagog') || level.includes('spo');
+      });
+
+      res.json({
+        classrooms: classesRes.data ?? [],
+        students: studentsRes.data ?? [],
+        educators: pedagogicalTeam,
+        attendanceRecords: attendanceRes.data ?? [],
+        observations: obsRes.data ?? [],
+        lessonPlans: lessonsRes.data ?? [],
+        incidents: incidentsRes.data ?? [],
+        announcements: (announcementsRes.data ?? []).map((a) => stripAnnouncementAttachmentData(a))
+      });
+    } catch (error) {
+      sendDbError(res, error, 'Erro ao carregar o espaço da Direcção Pedagógica.');
     }
   });
 
@@ -2118,7 +2966,10 @@ export function createApiRouter(): Router {
           summary: summary.trim(),
           attachments: [],
           status: 'Planeada',
-          created_by: formatEducatorNameServer(req.user?.name || 'Tia Educadora')
+          created_by:
+            req.user?.role === 'admin'
+              ? `${req.user.name} (${req.user.directionScope === 'pedagogica' ? 'Direcção Pedagógica' : 'Direcção'})`
+              : formatEducatorNameServer(req.user?.name || 'Tia Educadora')
         })
         .select('*')
         .single();
@@ -2158,7 +3009,10 @@ export function createApiRouter(): Router {
           spo_referral: Boolean(spoReferral),
           notified_family: Boolean(notifiedFamily),
           teacher_note: typeof teacherNote === 'string' ? teacherNote.trim() : null,
-          created_by: formatEducatorNameServer(req.user?.name || 'Tia Educadora')
+          created_by:
+            req.user?.role === 'admin'
+              ? `${req.user.name} (${req.user.directionScope === 'pedagogica' ? 'Direcção Pedagógica' : 'Direcção'})`
+              : formatEducatorNameServer(req.user?.name || 'Tia Educadora')
         })
         .select('*')
         .single();
@@ -2430,30 +3284,30 @@ export function createApiRouter(): Router {
   // ============================================================================
   // NOTIFICAÇÕES EM TEMPO REAL (SSE) & WEB PUSH (ADMIN + ENCARREGADOS)
   // ============================================================================
-  router.get('/admin/push/vapid-status', requireAuth, requireRole(['admin']), async (_req, res) => {
+  router.get('/admin/push/vapid-status', requireAuth, requireRole(['admin']), requireDirectionScope(['geral']), async (_req, res) => {
     try {
       const supabase = getSupabaseClient();
-      const status = await ensureVapidKeysInDb(supabase, { rotate: false });
-      res.json(status);
+      const { publicKey: _omitted, ...safeStatus } = await ensureVapidKeysInDb(supabase, { rotate: false });
+      res.json(safeStatus);
     } catch (error) {
-      sendDbError(res, error, 'Erro ao verificar chaves VAPID em portal_config.');
+      sendDbError(res, error, 'Erro ao verificar configuração Push em portal_config.');
     }
   });
 
-  router.post('/admin/push/generate-vapid', requireAuth, requireRole(['admin']), async (req: AuthRequest, res) => {
+  router.post('/admin/push/generate-vapid', requireAuth, requireRole(['admin']), requireDirectionScope(['geral']), async (req: AuthRequest, res) => {
     const rotate = Boolean((req.body as { rotate?: unknown } | undefined)?.rotate);
     try {
       const supabase = getSupabaseClient();
-      const status = await ensureVapidKeysInDb(supabase, { rotate });
-      if (status.schemaMissing) {
+      const { publicKey: _omitted, ...safeStatus } = await ensureVapidKeysInDb(supabase, { rotate });
+      if (safeStatus.schemaMissing) {
         res.status(503).json({
           error: 'A tabela portal_config ainda não existe no Supabase. Execute primeiro o script supabase/schema.sql no SQL Editor.'
         });
         return;
       }
-      res.json({ ok: true, ...status });
+      res.json({ ok: true, ...safeStatus });
     } catch (error) {
-      sendDbError(res, error, 'Erro ao gerar e gravar chaves VAPID em portal_config.');
+      sendDbError(res, error, 'Erro ao gerar e gravar chaves Push em portal_config.');
     }
   });
 

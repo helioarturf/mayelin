@@ -1176,6 +1176,8 @@ function createApiRouter() {
   router.get("/admin/overview", requireAuth, requireRole(["admin"]), async (_req, res) => {
     try {
       const supabase = getSupabaseClient();
+      ensureVapidKeysInDb(supabase).catch(() => {
+      });
       const [classesRes, financeRes, staffRes, announcementsRes, appointmentsRes, studentsRes, pickupsRes, expensesRes] = await Promise.all([
         supabase.from("classrooms").select("*").order("created_at", { ascending: true }),
         supabase.from("financial_records").select("*").order("created_at", { ascending: false }),
@@ -1812,14 +1814,8 @@ function createApiRouter() {
     }
   });
   router.get("/admin/factplus/status", requireAuth, requireRole(["admin"]), (_req, res) => {
-    let apiUrl = "https://api.factplus.co.ao";
-    try {
-      apiUrl = resolveFactPlusApiUrl();
-    } catch {
-    }
     res.json({
-      configured: isFactPlusConfigured(),
-      apiUrl
+      configured: isFactPlusConfigured()
     });
   });
   router.post("/admin/financial/:id/validate-factplus", requireAuth, requireRole(["admin"]), async (req, res) => {
@@ -2503,26 +2499,26 @@ function createApiRouter() {
   router.get("/admin/push/vapid-status", requireAuth, requireRole(["admin"]), async (_req, res) => {
     try {
       const supabase = getSupabaseClient();
-      const status = await ensureVapidKeysInDb(supabase, { rotate: false });
-      res.json(status);
+      const { publicKey: _omitted, ...safeStatus } = await ensureVapidKeysInDb(supabase, { rotate: false });
+      res.json(safeStatus);
     } catch (error) {
-      sendDbError(res, error, "Erro ao verificar chaves VAPID em portal_config.");
+      sendDbError(res, error, "Erro ao verificar configura\xE7\xE3o Push em portal_config.");
     }
   });
   router.post("/admin/push/generate-vapid", requireAuth, requireRole(["admin"]), async (req, res) => {
     const rotate = Boolean(req.body?.rotate);
     try {
       const supabase = getSupabaseClient();
-      const status = await ensureVapidKeysInDb(supabase, { rotate });
-      if (status.schemaMissing) {
+      const { publicKey: _omitted, ...safeStatus } = await ensureVapidKeysInDb(supabase, { rotate });
+      if (safeStatus.schemaMissing) {
         res.status(503).json({
           error: "A tabela portal_config ainda n\xE3o existe no Supabase. Execute primeiro o script supabase/schema.sql no SQL Editor."
         });
         return;
       }
-      res.json({ ok: true, ...status });
+      res.json({ ok: true, ...safeStatus });
     } catch (error) {
-      sendDbError(res, error, "Erro ao gerar e gravar chaves VAPID em portal_config.");
+      sendDbError(res, error, "Erro ao gerar e gravar chaves Push em portal_config.");
     }
   });
   router.get("/guardian/push/vapid-public-key", requireAuth, requireRole(["pais", "admin"]), async (_req, res) => {

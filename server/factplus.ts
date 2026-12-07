@@ -123,13 +123,13 @@ export function resolveFactPlusApiUrl(): string {
   try {
     parsed = new URL(raw);
   } catch {
-    throw new Error('FACTPLUS_API_URL inválido.');
+    throw new Error('Endereço de ligação FactPlus inválido.');
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    throw new Error('FACTPLUS_API_URL deve usar HTTPS ou HTTP.');
+    throw new Error('A ligação FactPlus deve usar HTTPS ou HTTP.');
   }
   if (isPrivateOrLoopbackHost(parsed.hostname)) {
-    throw new Error('FACTPLUS_API_URL não pode apontar para endereços internos ou locais.');
+    throw new Error('A ligação FactPlus não pode apontar para endereços internos ou locais.');
   }
   return parsed.toString().replace(/\/$/, '');
 }
@@ -289,7 +289,7 @@ export function runLocalFiscalValidation(record: FinancialRecordInput): LocalFis
 async function callFactPlusEndpoint(payload: Record<string, unknown>): Promise<FactPlusApiRawResponse> {
   const apiKey = getFactPlusApiKey();
   if (!apiKey) {
-    throw new Error('FACTPLUS_API_KEY não está configurada no servidor.');
+    throw new Error('A ligação online com a FactPlus não está configurada no servidor.');
   }
   const apiUrl = resolveFactPlusApiUrl();
 
@@ -486,4 +486,560 @@ export async function alterFactPlusDocument(
     message: raw.message || 'Estado atualizado na FactPlus.',
     raw
   };
+}
+
+export interface FactPlusParsedDocument {
+  invoiceNumber: string;
+  factplusReference: string | null;
+  docType: FactPlusDocType;
+  guardianName: string;
+  studentName: string;
+  nif: string;
+  description: string;
+  amount: number;
+  status: 'Liquidado' | 'Pendente' | 'Aviso Enviado';
+  factplusStatus: string;
+  issueDate: string;
+  dueDate: string;
+  currency: 'AOA' | 'USD' | 'EUR';
+  taxRate: number;
+  taxExemptionCode: string;
+  clientAddress: string;
+  clientCity: string;
+  clientEmail: string | null;
+  itemCode: string;
+  quantity: number;
+  unitPrice: number;
+  observation: string | null;
+  source: 'factplus-online' | 'saft-ao' | 'csv';
+}
+
+function mapDocTypeFromPrefixOrName(rawType: string, invoiceNo?: string): FactPlusDocType {
+  const combined = `${rawType} ${invoiceNo || ''}`.trim().toLowerCase();
+  if (combined.includes('factura-recibo') || combined.includes('fatura-recibo') || /^fr[\s/-]/i.test(invoiceNo || '')) {
+    return 'factura-recibo';
+  }
+  if (combined.includes('proforma') || /^pp[\s/-]/i.test(invoiceNo || '')) {
+    return 'proforma';
+  }
+  if (combined.includes('credito') || /^nc[\s/-]/i.test(invoiceNo || '')) {
+    return 'nota-credito';
+  }
+  if (combined.includes('debito') || /^nd[\s/-]/i.test(invoiceNo || '')) {
+    return 'nota-debito';
+  }
+  return 'factura';
+}
+
+function normalizeStatusFromExternal(
+  rawStatus: string,
+  docType: FactPlusDocType
+): { status: 'Liquidado' | 'Pendente' | 'Aviso Enviado'; factplusStatus: string } {
+  const lower = rawStatus.trim().toLowerCase();
+  if (lower === 'a' || lower.includes('cancel') || lower.includes('anulad') || lower.includes('refus')) {
+    return { status: 'Pendente', factplusStatus: 'Anulada (FactPlus)' };
+  }
+  if (
+    docType === 'factura-recibo' ||
+    lower === 'settled' ||
+    lower === 'paid' ||
+    lower.includes('liquidad') ||
+    lower.includes('pago') ||
+    lower === 'f'
+  ) {
+    return { status: 'Liquidado', factplusStatus: 'Certificada FactPlus' };
+  }
+  if (lower.includes('aviso') || lower.includes('overdue') || lower.includes('vencid')) {
+    return { status: 'Aviso Enviado', factplusStatus: 'Certificada FactPlus' };
+  }
+  return { status: 'Pendente', factplusStatus: 'Certificada FactPlus' };
+}
+
+function normalizeNifSafe(raw?: string | null): string {
+  const clean = String(raw || '').replace(/\s+/g, '').trim();
+  if (/^(999999999|\d{9,10})$/.test(clean)) return clean;
+  return '999999999';
+}
+
+function parseFlexibleNumber(raw: unknown): number {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : 0;
+  if (typeof raw !== 'string') return 0;
+  let s = raw.replace(/[^\d.,-]/g, '').trim();
+  if (!s) return 0;
+  if (s.includes(',') && s.includes('.')) {
+    if (s.lastIndexOf(',') > s.lastIndexOf('.')) {
+      s = s.replace(/\./g, '').replace(',', '.');
+    } else {
+      s = s.replace(/,/g, '');
+    }
+  } else if (s.includes(',')) {
+    const parts = s.split(',');
+    if (parts[parts.length - 1].length <= 2) {
+      s = s.replace(',', '.');
+    } else {
+      s = s.replace(/,/g, '');
+    }
+  }
+  const num = Number(s);
+  return Number.isFinite(num) ? num : 0;
+}
+
+function extractFactPlusListArray(data: unknown): Array<Record<string, unknown>> {
+  if (Array.isArray(data)) {
+    return data.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'));
+  }
+  if (data && typeof data === 'object') {
+    const obj = data as Record<string, unknown>;
+    for (const key of ['documents', 'invoices', 'items', 'records', 'list']) {
+      if (Array.isArray(obj[key])) {
+        return (obj[key] as unknown[]).filter(
+          (item): item is Record<string, unknown> => Boolean(item && typeof item === 'object')
+        );
+      }
+    }
+    if (obj.reference || obj.number || obj.document_number || obj.vref) {
+      return [obj];
+    }
+  }
+  return [];
+}
+
+export async function listFactPlusDocuments(
+  docType: FactPlusDocType = 'factura'
+): Promise<{
+  success: boolean;
+  message: string;
+  documents: FactPlusParsedDocument[];
+}> {
+  const raw = await callFactPlusEndpoint({
+    apicall: 'VIEW',
+    document: {
+      reference: '',
+      type: docType
+    }
+  });
+
+  const rows = extractFactPlusListArray(raw.data);
+  const documents: FactPlusParsedDocument[] = [];
+
+  for (let i = 0; i < rows.length && documents.length < 500; i++) {
+    const row = rows[i];
+    const clientObj =
+      row.client && typeof row.client === 'object' ? (row.client as Record<string, unknown>) : {};
+    const itemsArr = Array.isArray(row.items)
+      ? (row.items.filter((it): it is Record<string, unknown> => Boolean(it && typeof it === 'object')))
+      : [];
+    const firstItem = itemsArr[0] || {};
+
+    const rawRef = String(row.reference ?? row.document_reference ?? row.id ?? '').trim();
+    const rawNum = String(
+      row.vref ?? row.number ?? row.document_number ?? row.invoice_no ?? row.doc_number ?? ''
+    ).trim();
+    const prefix =
+      docType === 'factura-recibo'
+        ? 'FR'
+        : docType === 'proforma'
+        ? 'PP'
+        : docType === 'nota-credito'
+        ? 'NC'
+        : docType === 'nota-debito'
+        ? 'ND'
+        : 'FT';
+    const fallbackYear = new Date().getFullYear();
+    const invoiceNumber = rawNum || (rawRef ? `${prefix}-FP/${rawRef}` : `${prefix}-${fallbackYear}/FP-${i + 1}`);
+
+    const amount = parseFlexibleNumber(
+      row.total ?? row.gross_total ?? row.amount ?? row.grand_total ?? firstItem.total ?? firstItem.price
+    );
+    if (amount <= 0) continue;
+
+    const guardianName =
+      String(
+        clientObj.name ?? row.client_name ?? row.customer_name ?? row.guardian_name ?? 'Encarregado FactPlus'
+      ).trim() || 'Encarregado FactPlus';
+    const nif = normalizeNifSafe(
+      String(clientObj.nif ?? row.client_nif ?? row.nif ?? row.customer_tax_id ?? '999999999')
+    );
+
+    const issueDate = normalizeFactPlusDate(
+      String(row.date ?? row.issue_date ?? row.created_at ?? '')
+    );
+    const dueDate = normalizeFactPlusDate(
+      String(row.duedate ?? row.due_date ?? issueDate),
+      issueDate
+    );
+
+    const rawStatus = String(row.status ?? row.document_status ?? '');
+    const mappedStatus = normalizeStatusFromExternal(rawStatus, docType);
+
+    const description =
+      String(
+        firstItem.description ?? row.description ?? row.observation ?? 'Mensalidade / Serviço Escolar'
+      ).trim() || 'Mensalidade / Serviço Escolar';
+    const qty = Math.max(1, parseFlexibleNumber(firstItem.quantity) || 1);
+    const taxRate = [0, 5, 7, 14].includes(parseFlexibleNumber(firstItem.tax))
+      ? parseFlexibleNumber(firstItem.tax)
+      : 0;
+    const unitPrice =
+      parseFlexibleNumber(firstItem.price) ||
+      Number((amount / (qty * (1 + taxRate / 100))).toFixed(2));
+    const rawCurrency = String(row.currency || 'AOA').toUpperCase();
+    const currency: 'AOA' | 'USD' | 'EUR' =
+      rawCurrency === 'USD' || rawCurrency === 'EUR' ? rawCurrency : 'AOA';
+
+    documents.push({
+      invoiceNumber,
+      factplusReference: rawRef || null,
+      docType,
+      guardianName,
+      studentName: String(row.student_name ?? guardianName).trim() || guardianName,
+      nif,
+      description,
+      amount,
+      status: mappedStatus.status,
+      factplusStatus: mappedStatus.factplusStatus,
+      issueDate,
+      dueDate,
+      currency,
+      taxRate,
+      taxExemptionCode: String(firstItem.exemption_code || (taxRate === 0 ? 'M10' : '')).trim() || 'M10',
+      clientAddress: String(clientObj.address ?? row.client_address ?? 'Luanda, Angola').trim() || 'Luanda, Angola',
+      clientCity: String(clientObj.city ?? row.client_city ?? 'Luanda').trim() || 'Luanda',
+      clientEmail:
+        typeof (clientObj.email ?? row.client_email) === 'string' &&
+        String(clientObj.email ?? row.client_email).includes('@')
+          ? String(clientObj.email ?? row.client_email).trim()
+          : null,
+      itemCode: String(firstItem.itemcode ?? 'PROP-EDU').trim() || 'PROP-EDU',
+      quantity: qty,
+      unitPrice,
+      observation: typeof row.observation === 'string' && row.observation.trim() ? row.observation.trim() : null,
+      source: 'factplus-online'
+    });
+  }
+
+  return {
+    success: raw.result === 'success',
+    message:
+      raw.message ||
+      (documents.length > 0
+        ? `${documents.length} documento(s) encontrado(s) na FactPlus.`
+        : 'Nenhum documento encontrado na FactPlus para este tipo.'),
+    documents
+  };
+}
+
+export async function sendFactPlusDocument(
+  reference: string,
+  docType: FactPlusDocType,
+  recipient: {
+    address: string;
+    subject: string;
+    message: string;
+  }
+): Promise<{ success: boolean; message: string; raw: FactPlusApiRawResponse }> {
+  const raw = await callFactPlusEndpoint({
+    apicall: 'SEND',
+    document: {
+      reference: reference.trim(),
+      type: docType
+    },
+    recipient: {
+      address: recipient.address.trim(),
+      subject: recipient.subject.trim(),
+      message: recipient.message.trim(),
+      copy: '0'
+    }
+  });
+
+  return {
+    success: raw.result === 'success',
+    message:
+      raw.message ||
+      (raw.result === 'success'
+        ? `Documento enviado por e-mail para ${recipient.address.trim()} via FactPlus.`
+        : 'A FactPlus não conseguiu enviar o e-mail.'),
+    raw
+  };
+}
+
+export async function createFactPlusReceipt(
+  reference: string,
+  amount: number,
+  paymentMethod?: string
+): Promise<{ success: boolean; reference: string | null; message: string; raw: FactPlusApiRawResponse }> {
+  const raw = await callFactPlusEndpoint({
+    apicall: 'RECEIPT',
+    document: {
+      reference: reference.trim(),
+      value: String(amount),
+      payment_method: paymentMethod || 'Multicaixa'
+    }
+  });
+
+  return {
+    success: raw.result === 'success',
+    reference: extractFactPlusReference(raw.data),
+    message: raw.message || 'Recibo emitido na FactPlus.',
+    raw
+  };
+}
+
+function decodeXmlEntities(input: string): string {
+  return input
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .trim();
+}
+
+function extractXmlTag(block: string, tagName: string): string {
+  const regex = new RegExp(`<(?:[a-z0-9_]+:)?${tagName}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/(?:[a-z0-9_]+:)?${tagName}>`, 'i');
+  const match = block.match(regex);
+  return match ? decodeXmlEntities(match[1]) : '';
+}
+
+function extractXmlBlocks(xml: string, tagName: string): string[] {
+  const regex = new RegExp(`<(?:[a-z0-9_]+:)?${tagName}(?:\\s[^>]*)?>[\\s\\S]*?<\\/(?:[a-z0-9_]+:)?${tagName}>`, 'gi');
+  return xml.match(regex) ?? [];
+}
+
+function splitCsvRow(line: string, delimiter: string): string[] {
+  const cells: string[] = [];
+  let current = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        current += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === delimiter && !inQuotes) {
+      cells.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+export function parseFactPlusImportFile(
+  filename: string,
+  rawContent: string
+): { source: 'saft-ao' | 'csv'; documents: FactPlusParsedDocument[] } {
+  const content = rawContent.replace(/^\uFEFF/, '').trim();
+  if (!content) {
+    throw new Error('O ficheiro selecionado está vazio.');
+  }
+  if (Buffer.byteLength(content, 'utf8') > 5 * 1024 * 1024) {
+    throw new Error('O ficheiro excede o limite máximo permitido de 5 MB.');
+  }
+
+  const lowerName = filename.toLowerCase();
+  const looksLikeXml =
+    lowerName.endsWith('.xml') ||
+    content.startsWith('<?xml') ||
+    content.includes('<AuditFile') ||
+    content.includes('<SalesInvoices');
+
+  if (looksLikeXml) {
+    // Reject DOCTYPE/ENTITY declarations defensively
+    if (/<!DOCTYPE|<!ENTITY/i.test(content)) {
+      throw new Error('Ficheiro XML não permitido por conter declarações externas.');
+    }
+
+    const customerMap = new Map<
+      string,
+      { name: string; nif: string; address: string; city: string; email: string | null }
+    >();
+    for (const custBlock of extractXmlBlocks(content, 'Customer')) {
+      const id = extractXmlTag(custBlock, 'CustomerID');
+      if (!id) continue;
+      customerMap.set(id, {
+        name: extractXmlTag(custBlock, 'CompanyName') || 'Cliente FactPlus',
+        nif: normalizeNifSafe(extractXmlTag(custBlock, 'CustomerTaxID')),
+        address: extractXmlTag(custBlock, 'AddressDetail') || 'Luanda, Angola',
+        city: extractXmlTag(custBlock, 'City') || 'Luanda',
+        email: extractXmlTag(custBlock, 'Email') || null
+      });
+    }
+
+    const invoiceBlocks = extractXmlBlocks(content, 'Invoice');
+    if (invoiceBlocks.length === 0) {
+      throw new Error('Nenhuma fatura encontrada dentro do ficheiro SAF-T (AO) XML.');
+    }
+
+    const documents: FactPlusParsedDocument[] = [];
+    for (let i = 0; i < invoiceBlocks.length && documents.length < 500; i++) {
+      const inv = invoiceBlocks[i];
+      const invoiceNumber = extractXmlTag(inv, 'InvoiceNo');
+      if (!invoiceNumber) continue;
+
+      const grossTotal = parseFlexibleNumber(extractXmlTag(inv, 'GrossTotal'));
+      if (grossTotal <= 0) continue;
+
+      const customerId = extractXmlTag(inv, 'CustomerID');
+      const cust = customerMap.get(customerId);
+      const rawInvType = extractXmlTag(inv, 'InvoiceType');
+      const docType = mapDocTypeFromPrefixOrName(rawInvType, invoiceNumber);
+      const rawInvStatus = extractXmlTag(inv, 'InvoiceStatus');
+      const mappedStatus = normalizeStatusFromExternal(rawInvStatus, docType);
+
+      const issueDate = normalizeFactPlusDate(extractXmlTag(inv, 'InvoiceDate'));
+      const rawHash = extractXmlTag(inv, 'Hash');
+      const factplusReference = rawHash && rawHash !== '0' ? rawHash : invoiceNumber;
+
+      const lineBlocks = extractXmlBlocks(inv, 'Line');
+      const firstLine = lineBlocks[0] || inv;
+      const lineDesc =
+        extractXmlTag(firstLine, 'ProductDescription') ||
+        extractXmlTag(firstLine, 'Description') ||
+        'Mensalidade Escolar';
+      const itemCode = extractXmlTag(firstLine, 'ProductCode') || 'PROP-EDU';
+      const qty = Math.max(1, parseFlexibleNumber(extractXmlTag(firstLine, 'Quantity')) || 1);
+      const taxPct = parseFlexibleNumber(extractXmlTag(firstLine, 'TaxPercentage'));
+      const taxRate = [0, 5, 7, 14].includes(taxPct) ? taxPct : 0;
+      const exemptionCode =
+        taxRate === 0 ? extractXmlTag(firstLine, 'TaxExemptionCode') || 'M10' : '';
+      const unitPrice =
+        parseFlexibleNumber(extractXmlTag(firstLine, 'UnitPrice')) ||
+        Number((grossTotal / (qty * (1 + taxRate / 100))).toFixed(2));
+
+      documents.push({
+        invoiceNumber,
+        factplusReference,
+        docType,
+        guardianName: cust?.name || 'Encarregado FactPlus',
+        studentName: cust?.name || 'Aluno Importado',
+        nif: cust?.nif || '999999999',
+        description: lineDesc,
+        amount: grossTotal,
+        status: mappedStatus.status,
+        factplusStatus: mappedStatus.factplusStatus,
+        issueDate,
+        dueDate: issueDate,
+        currency: 'AOA',
+        taxRate,
+        taxExemptionCode: exemptionCode || 'M10',
+        clientAddress: cust?.address || 'Luanda, Angola',
+        clientCity: cust?.city || 'Luanda',
+        clientEmail: cust?.email || null,
+        itemCode,
+        quantity: qty,
+        unitPrice,
+        observation: `Importado de SAF-T (AO) · ${invoiceNumber}`,
+        source: 'saft-ao'
+      });
+    }
+
+    return { source: 'saft-ao', documents };
+  }
+
+  // Parse CSV / TSV exported from FactPlus
+  const lines = content
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  if (lines.length < 2) {
+    throw new Error('O ficheiro CSV deve conter cabeçalho e pelo menos uma linha de fatura.');
+  }
+
+  const headerLine = lines[0];
+  const semicolonCount = (headerLine.match(/;/g) || []).length;
+  const commaCount = (headerLine.match(/,/g) || []).length;
+  const tabCount = (headerLine.match(/\t/g) || []).length;
+  const delimiter = tabCount > semicolonCount && tabCount > commaCount ? '\t' : semicolonCount >= commaCount ? ';' : ',';
+
+  const normalizeHeader = (h: string) =>
+    h
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]/g, '');
+
+  const headers = splitCsvRow(headerLine, delimiter).map(normalizeHeader);
+  const findCol = (aliases: string[]): number =>
+    headers.findIndex((h) => aliases.some((a) => h === a || h.includes(a)));
+
+  const colInvoice = findCol(['fatura', 'factura', 'documento', 'invoiceno', 'numero', 'doc']);
+  const colRef = findCol(['referencia', 'reference', 'hash', 'factplusref']);
+  const colGuardian = findCol(['cliente', 'adquirente', 'encarregado', 'customer', 'entidade', 'nome']);
+  const colStudent = findCol(['crianca', 'aluno', 'educando', 'student']);
+  const colNif = findCol(['nif', 'taxid', 'contribuinte']);
+  const colDesc = findCol(['descricao', 'description', 'servico', 'artigo']);
+  const colAmount = findCol(['valor', 'montante', 'total', 'amount', 'grosstotal', 'liquido']);
+  const colDate = findCol(['emissao', 'data', 'date', 'invoicedate']);
+  const colDue = findCol(['vencimento', 'duedate']);
+  const colStatus = findCol(['estado', 'status', 'situacao']);
+  const colType = findCol(['tipo', 'type', 'serie']);
+  const colCurrency = findCol(['moeda', 'currency']);
+
+  if (colAmount === -1) {
+    throw new Error('Coluna de valor/montante não encontrada no ficheiro CSV.');
+  }
+
+  const documents: FactPlusParsedDocument[] = [];
+  for (let i = 1; i < lines.length && documents.length < 500; i++) {
+    const cells = splitCsvRow(lines[i], delimiter);
+    const amount = parseFlexibleNumber(cells[colAmount]);
+    if (amount <= 0) continue;
+
+    const rawInv = colInvoice !== -1 ? cells[colInvoice] : '';
+    const rawRef = colRef !== -1 ? cells[colRef] : '';
+    const rawType = colType !== -1 ? cells[colType] : '';
+    const docType = mapDocTypeFromPrefixOrName(rawType, rawInv);
+    const fallbackNum = `${docType === 'factura-recibo' ? 'FR' : docType === 'proforma' ? 'PP' : 'FT'}-FP/${i}`;
+    const invoiceNumber = rawInv || rawRef || fallbackNum;
+    const rawStatus = colStatus !== -1 ? cells[colStatus] : '';
+    const mappedStatus = normalizeStatusFromExternal(rawStatus, docType);
+    const guardianName = (colGuardian !== -1 ? cells[colGuardian] : '') || 'Cliente FactPlus';
+    const studentName = (colStudent !== -1 ? cells[colStudent] : '') || guardianName;
+    const nif = normalizeNifSafe(colNif !== -1 ? cells[colNif] : '999999999');
+    const description = (colDesc !== -1 ? cells[colDesc] : '') || 'Mensalidade Escolar';
+    const issueDate = normalizeFactPlusDate(colDate !== -1 ? cells[colDate] : '');
+    const dueDate = normalizeFactPlusDate(colDue !== -1 ? cells[colDue] : issueDate, issueDate);
+    const rawCurr = (colCurrency !== -1 ? cells[colCurrency] : 'AOA').toUpperCase();
+    const currency: 'AOA' | 'USD' | 'EUR' =
+      rawCurr === 'USD' || rawCurr === 'EUR' ? rawCurr : 'AOA';
+
+    documents.push({
+      invoiceNumber,
+      factplusReference: rawRef || invoiceNumber,
+      docType,
+      guardianName,
+      studentName,
+      nif,
+      description,
+      amount,
+      status: mappedStatus.status,
+      factplusStatus: mappedStatus.factplusStatus,
+      issueDate,
+      dueDate,
+      currency,
+      taxRate: 0,
+      taxExemptionCode: 'M10',
+      clientAddress: 'Luanda, Angola',
+      clientCity: 'Luanda',
+      clientEmail: null,
+      itemCode: 'PROP-EDU',
+      quantity: 1,
+      unitPrice: amount,
+      observation: `Importado de ficheiro CSV FactPlus (${filename})`,
+      source: 'csv'
+    });
+  }
+
+  if (documents.length === 0) {
+    throw new Error('Nenhuma fatura válida com valor superior a zero foi encontrada no ficheiro.');
+  }
+
+  return { source: 'csv', documents };
 }

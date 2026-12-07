@@ -32,12 +32,12 @@ export default function ParentPortalSection({ onOpenPortal }: ParentPortalSectio
             </h3>
           </div>
           <p className="text-xs sm:text-sm text-[#5c3f42] max-w-md">
-            Conectamos direção, educadoras (Tias) e famílias numa única plataforma interativa e segura.
+            Conectamos Direcção Geral, Direcção Pedagógica, educadoras (Tias) e famílias numa única plataforma interativa e segura.
           </p>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5 sm:gap-4 pt-2">
-          {/* 1. Administração e Gestão Escolar */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 sm:gap-4 pt-2">
+          {/* 1. Direcção Geral */}
           <div
             onClick={() => onOpenPortal('admin')}
             className="p-4 sm:p-5 rounded-2xl bg-pink-50/60 border border-pink-200/80 hover:bg-pink-100/70 cursor-pointer group transition-all flex flex-col justify-between space-y-3"
@@ -47,17 +47,42 @@ export default function ParentPortalSection({ onOpenPortal }: ParentPortalSectio
                 <Building2 className="w-5 h-5" />
               </div>
               <h4 className="text-sm sm:text-base font-['Quicksand'] font-bold text-[#211a14]">
-                Administração e Gestão Escolar
+                Direcção Geral
               </h4>
               <p className="text-xs text-[#5c3f42] mt-1 leading-relaxed">
-                Painel executivo, controle de vagas, gestão de visitas agendadas, comunicados oficiais e portaria.
+                Gestão executiva e financeira, propinas em Kwanza (Kz), despesas, acessos da equipa, visitas e portaria.
               </p>
             </div>
             <button
               type="button"
               className="text-xs font-bold text-[#ed145b] flex items-center gap-1 group-hover:underline pt-1 text-left"
             >
-              <span>Acessar Painel da Gestão</span>
+              <span>Aceder à Direcção Geral</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {/* 2. Direcção Pedagógica */}
+          <div
+            onClick={() => onOpenPortal('admin')}
+            className="p-4 sm:p-5 rounded-2xl bg-cyan-50/60 border border-cyan-200/80 hover:bg-cyan-100/70 cursor-pointer group transition-all flex flex-col justify-between space-y-3"
+          >
+            <div>
+              <div className="w-10 h-10 rounded-xl bg-cyan-700 text-white flex items-center justify-center shadow-xs mb-3 group-hover:scale-105 transition-transform">
+                <Shield className="w-5 h-5" />
+              </div>
+              <h4 className="text-sm sm:text-base font-['Quicksand'] font-bold text-[#211a14]">
+                Direcção Pedagógica
+              </h4>
+              <p className="text-xs text-[#5c3f42] mt-1 leading-relaxed">
+                Supervisão das turmas e educadoras, planos curriculares, rotinas diárias e acompanhamento SPO.
+              </p>
+            </div>
+            <button
+              type="button"
+              className="text-xs font-bold text-cyan-800 flex items-center gap-1 group-hover:underline pt-1 text-left"
+            >
+              <span>Aceder à Direcção Pedagógica</span>
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           </div>
@@ -257,7 +282,7 @@ export default function ParentPortalSection({ onOpenPortal }: ParentPortalSectio
               onClick={() => onOpenPortal('admin')}
               className="min-h-[48px] inline-flex items-center justify-center gap-2.5 px-6 sm:px-7 py-3.5 rounded-full bg-[#ed145b] text-white font-['Nunito_Sans'] font-bold text-sm sm:text-base ninos-shadow-lg hover:bg-pink-600 hover:scale-105 active:scale-95 transition-all"
             >
-              <span>Aceder ao Portal (3 Perfis)</span>
+              <span>Aceder ao Portal Escolar</span>
               <ArrowRight className="w-4 h-4" />
             </button>
 

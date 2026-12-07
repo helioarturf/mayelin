@@ -10,15 +10,40 @@ function getSessionSecret(): string {
 }
 
 export type PortalRole = 'admin' | 'educador' | 'pais';
+export type DirectionScope = 'geral' | 'pedagogica';
 
 export interface SessionUser {
   id: string;
   name: string;
   email: string;
   role: PortalRole;
+  directionScope?: DirectionScope;
   title: string;
   avatarLetter: string;
   nif?: string;
+  mustChangePassword?: boolean;
+}
+
+export function resolveDirectionScope(input: {
+  role?: string | null;
+  access_level?: string | null;
+  department?: string | null;
+  title?: string | null;
+}): DirectionScope | undefined {
+  if (input.role !== 'admin') return undefined;
+  const combined = [input.access_level, input.department, input.title]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+  if (
+    combined.includes('pedagóg') ||
+    combined.includes('pedagog') ||
+    combined.includes('coordenação') ||
+    combined.includes('coordenacao')
+  ) {
+    return 'pedagogica';
+  }
+  return 'geral';
 }
 
 export interface AuthRequest extends Request {
@@ -46,8 +71,20 @@ export function hashPassword(password: string): string {
   return `${salt}:${derivedKey}`;
 }
 
+export function hashProvisionalPassword(password: string): string {
+  return `provisional:${hashPassword(password)}`;
+}
+
+export function isProvisionalPasswordHash(storedHash: string): boolean {
+  return typeof storedHash === 'string' && storedHash.startsWith('provisional:');
+}
+
 export function verifyPassword(password: string, storedHash: string): boolean {
-  const parts = storedHash.split(':');
+  if (typeof storedHash !== 'string' || !storedHash) return false;
+  const normalized = storedHash.startsWith('provisional:')
+    ? storedHash.slice('provisional:'.length)
+    : storedHash;
+  const parts = normalized.split(':');
   if (parts.length !== 2) return false;
   const [salt, originalHex] = parts;
   if (!salt || !originalHex) return false;
@@ -216,7 +253,7 @@ export async function verifySupabaseJwtWithJwks(token: string): Promise<SessionU
     const supabase = getSupabaseClient();
     const { data: userRow, error } = await supabase
       .from('portal_users')
-      .select('id, name, email, role, title, avatar_letter, nif, status')
+      .select('id, name, email, role, title, access_level, department, avatar_letter, nif, status')
       .eq('email', email)
       .maybeSingle();
 
@@ -229,6 +266,7 @@ export async function verifySupabaseJwtWithJwks(token: string): Promise<SessionU
       name: userRow.role === 'educador' ? formatEducatorNameServer(userRow.name) : userRow.name,
       email: userRow.email,
       role: userRow.role,
+      directionScope: resolveDirectionScope(userRow),
       title: userRow.title,
       avatarLetter: userRow.avatar_letter,
       nif: userRow.nif || undefined
@@ -238,7 +276,11 @@ export async function verifySupabaseJwtWithJwks(token: string): Promise<SessionU
   }
 }
 
-export async function requireAuth(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
+export async function requirePasswordChangeAuth(
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     res.status(401).json({ error: 'Sessão não autenticada. Por favor inicie sessão.' });
@@ -263,6 +305,38 @@ export async function requireAuth(req: AuthRequest, res: Response, next: NextFun
   next();
 }
 
+export async function requireAuth(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Sessão não autenticada. Por favor inicie sessão.' });
+    return;
+  }
+
+  const token = authHeader.slice('Bearer '.length).trim();
+  const sessionUser = verifySessionToken(token);
+  if (sessionUser) {
+    if (sessionUser.mustChangePassword) {
+      res.status(403).json({
+        error: 'É obrigatório atualizar a palavra-passe padrão para uma nova no primeiro login antes de aceder ao portal.',
+        code: 'PASSWORD_CHANGE_REQUIRED'
+      });
+      return;
+    }
+    req.user = sessionUser;
+    next();
+    return;
+  }
+
+  const jwksUser = await verifySupabaseJwtWithJwks(token);
+  if (!jwksUser) {
+    res.status(401).json({ error: 'Sessão expirada ou inválida. Inicie sessão novamente.' });
+    return;
+  }
+
+  req.user = jwksUser;
+  next();
+}
+
 export function requireRole(allowedRoles: PortalRole[]) {
   return (req: AuthRequest, res: Response, next: NextFunction): void => {
     if (!req.user) {
@@ -271,6 +345,30 @@ export function requireRole(allowedRoles: PortalRole[]) {
     }
     if (!allowedRoles.includes(req.user.role)) {
       res.status(403).json({ error: 'Sem permissão para aceder a este recurso.' });
+      return;
+    }
+    next();
+  };
+}
+
+export function requireDirectionScope(allowedScopes: DirectionScope[]) {
+  return (req: AuthRequest, res: Response, next: NextFunction): void => {
+    if (!req.user) {
+      res.status(401).json({ error: 'Sessão não autenticada.' });
+      return;
+    }
+    if (req.user.role !== 'admin') {
+      res.status(403).json({ error: 'Acesso reservado à Direção.' });
+      return;
+    }
+    const scope = req.user.directionScope ?? 'geral';
+    if (!allowedScopes.includes(scope)) {
+      res.status(403).json({
+        error:
+          scope === 'pedagogica'
+            ? 'Este recurso é exclusivo da Direcção Geral.'
+            : 'Este recurso é exclusivo da Direcção Pedagógica.'
+      });
       return;
     }
     next();
