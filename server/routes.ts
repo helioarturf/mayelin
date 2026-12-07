@@ -41,6 +41,12 @@ import {
   getVapidKeys,
   subscribeNotificationStream
 } from './notifications.ts';
+import {
+  generateStudentsGuardiansTemplateBuffer,
+  MAX_EXCEL_ROWS,
+  normalizeGuardianRelationship,
+  parseExcelOrCsvUpload
+} from './excelImport.ts';
 
 function normalizeRoleInput(role?: string): PortalRole {
   if (role === 'admin') return 'admin';
@@ -48,9 +54,183 @@ function normalizeRoleInput(role?: string): PortalRole {
   return 'pais';
 }
 
+const PENDING_EMAIL_DOMAIN = 'pendente.local';
+
+function isPendingGeneratedEmail(email?: string | null): boolean {
+  return typeof email === 'string' && email.trim().toLowerCase().endsWith(`@${PENDING_EMAIL_DOMAIN}`);
+}
+
+function buildPendingEmail(name: string): string {
+  const slug =
+    name
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '.')
+      .replace(/^\.+|\.+$/g, '')
+      .slice(0, 32) || 'utilizador';
+  const suffix = crypto.randomBytes(3).toString('hex');
+  return `sem-email.${slug}.${suffix}@${PENDING_EMAIL_DOMAIN}`;
+}
+
+function deriveNameFromEmailAddress(email: string): string {
+  const local = email.split('@')[0] || '';
+  const cleaned = local.replace(/[._-]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return '';
+  return cleaned.replace(/\b\w/g, (ch) => ch.toUpperCase()).slice(0, 140);
+}
+
 function sendDbError(res: Response, error: unknown, fallback: string): void {
   const { status, message } = handleDbError(error, fallback);
   res.status(status).json({ error: message });
+}
+
+const GUARDIAN_REL_CONFIG_KEY = 'guardian_relationships_map';
+
+interface GuardianRelationshipStore {
+  students: Record<string, string>;
+  users: Record<string, string>;
+}
+
+const inMemoryRelMap: GuardianRelationshipStore = {
+  students: {},
+  users: {}
+};
+
+function isMissingRelationshipColumnError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = String((err as { code?: unknown }).code ?? '');
+  const msg = String((err as { message?: unknown }).message ?? '');
+  return code === '42703' || code === 'PGRST204' || /guardian_relationship/i.test(msg);
+}
+
+function parseRelationshipFromTitle(title?: string | null): string | null {
+  if (typeof title !== 'string') return null;
+  const match = title.match(/^Encarregado\s*\(([^)]+)\)$/i);
+  return match && match[1] ? match[1].trim() : null;
+}
+
+function normalizeRelationshipInput(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const norm = normalizeGuardianRelationship(raw);
+  return norm ? norm.slice(0, 60) : null;
+}
+
+async function loadRelationshipStore(
+  supabase: ReturnType<typeof getSupabaseClient>
+): Promise<GuardianRelationshipStore> {
+  const merged: GuardianRelationshipStore = {
+    students: { ...inMemoryRelMap.students },
+    users: { ...inMemoryRelMap.users }
+  };
+  try {
+    const { data, error } = await supabase
+      .from('portal_config')
+      .select('value')
+      .eq('key', GUARDIAN_REL_CONFIG_KEY)
+      .maybeSingle();
+    if (!error && data?.value && typeof data.value === 'object') {
+      const val = data.value as { students?: unknown; users?: unknown };
+      if (val.students && typeof val.students === 'object') {
+        for (const [k, v] of Object.entries(val.students as Record<string, unknown>)) {
+          if (typeof v === 'string' && v.trim()) {
+            merged.students[k] = v.trim();
+            inMemoryRelMap.students[k] = v.trim();
+          }
+        }
+      }
+      if (val.users && typeof val.users === 'object') {
+        for (const [k, v] of Object.entries(val.users as Record<string, unknown>)) {
+          if (typeof v === 'string' && v.trim()) {
+            merged.users[k] = v.trim();
+            inMemoryRelMap.users[k] = v.trim();
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore if portal_config is unavailable
+  }
+  return merged;
+}
+
+async function saveRelationshipEntries(
+  supabase: ReturnType<typeof getSupabaseClient>,
+  updates: {
+    students?: Record<string, string | null>;
+    users?: Record<string, string | null>;
+  }
+): Promise<void> {
+  const store = await loadRelationshipStore(supabase);
+  if (updates.students) {
+    for (const [id, rel] of Object.entries(updates.students)) {
+      if (rel) {
+        store.students[id] = rel;
+        inMemoryRelMap.students[id] = rel;
+      } else {
+        delete store.students[id];
+        delete inMemoryRelMap.students[id];
+      }
+    }
+  }
+  if (updates.users) {
+    for (const [id, rel] of Object.entries(updates.users)) {
+      if (rel) {
+        store.users[id] = rel;
+        inMemoryRelMap.users[id] = rel;
+      } else {
+        delete store.users[id];
+        delete inMemoryRelMap.users[id];
+      }
+    }
+  }
+  try {
+    await supabase.from('portal_config').upsert(
+      {
+        key: GUARDIAN_REL_CONFIG_KEY,
+        value: store
+      },
+      { onConflict: 'key' }
+    );
+  } catch {
+    // Keep memory store if portal_config upsert fails
+  }
+}
+
+function attachRelationshipsToStudents<T extends Record<string, unknown>>(
+  students: T[],
+  store: GuardianRelationshipStore
+): Array<T & { guardian_relationship: string | null }> {
+  return students.map((st) => {
+    const id = String(st.id ?? '');
+    const existing =
+      typeof st.guardian_relationship === 'string' && st.guardian_relationship.trim()
+        ? st.guardian_relationship.trim()
+        : null;
+    return {
+      ...st,
+      guardian_relationship: existing ?? (id ? store.students[id] ?? null : null)
+    };
+  });
+}
+
+function attachRelationshipsToUsers<T extends Record<string, unknown>>(
+  users: T[],
+  store: GuardianRelationshipStore
+): Array<T & { guardian_relationship: string | null }> {
+  return users.map((u) => {
+    const id = String(u.id ?? '');
+    const existing =
+      typeof u.guardian_relationship === 'string' && u.guardian_relationship.trim()
+        ? u.guardian_relationship.trim()
+        : null;
+    const fromStore = id ? store.users[id] ?? null : null;
+    const fromTitle = u.role === 'pais' ? parseRelationshipFromTitle(u.title as string | null) : null;
+    return {
+      ...u,
+      guardian_relationship: existing ?? fromStore ?? fromTitle
+    };
+  });
 }
 
 const ALLOWED_ANNOUNCEMENT_MIME_TYPES = new Set([
@@ -606,15 +786,17 @@ export function createApiRouter(): Router {
         }
       }
 
+      const relStore = await loadRelationshipStore(supabase);
+
       res.json({
         classrooms: classesRes.data ?? [],
         financialRecords: financeRes.data ?? [],
         expenses: expensesData,
         expensesSchemaReady,
-        staffList: staffRes.data ?? [],
+        staffList: attachRelationshipsToUsers(staffRes.data ?? [], relStore),
         announcements: (announcementsRes.data ?? []).map((a) => stripAnnouncementAttachmentData(a)),
         appointments: appointmentsRes.data ?? [],
-        students: studentsRes.data ?? [],
+        students: attachRelationshipsToStudents(studentsRes.data ?? [], relStore),
         pickupAuthorizations: pickupsRes.data ?? []
       });
     } catch (error) {
@@ -666,7 +848,7 @@ export function createApiRouter(): Router {
     }
   });
 
-  function resolveStaffRoleMetadata(accessRole: unknown, rawName: string) {
+  function resolveStaffRoleMetadata(accessRole: unknown, rawName: string, guardianRelationship?: unknown) {
     const isEducadora = accessRole === 'Educadora (Tia)' || accessRole === 'educador';
     const isParent = accessRole === 'Pais' || accessRole === 'pais';
     const isPedagogica =
@@ -675,11 +857,14 @@ export function createApiRouter(): Router {
       accessRole === 'pedagogica';
     const portalRole: PortalRole = isEducadora ? 'educador' : isParent ? 'pais' : 'admin';
     const formattedName = isEducadora ? formatEducatorNameServer(rawName) : rawName.trim();
+    const normalizedRel = isParent ? normalizeRelationshipInput(guardianRelationship) : null;
 
     const roleTitle = isEducadora
       ? 'Educadora de Infância (Tia)'
       : isParent
-      ? 'Encarregado de Educação'
+      ? normalizedRel
+        ? `Encarregado (${normalizedRel})`
+        : 'Encarregado de Educação'
       : isPedagogica
       ? 'Direcção Pedagógica'
       : accessRole === 'Portaria'
@@ -716,6 +901,7 @@ export function createApiRouter(): Router {
       isEducadora,
       portalRole,
       formattedName,
+      guardianRelationship: normalizedRel,
       roleTitle,
       department,
       accessLevel
@@ -756,27 +942,40 @@ export function createApiRouter(): Router {
       email,
       password,
       accessRole,
+      guardianRelationship,
       nif,
       phone,
       useDefaultPassword,
       requirePasswordChange
     } = req.body ?? {};
     const wantsDefaultPassword = Boolean(useDefaultPassword) || (typeof password !== 'string' || password.length === 0);
+    const rawEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    const hasEmail = rawEmail.length > 0;
 
-    if (
-      typeof name !== 'string' ||
-      !name.trim() ||
-      typeof email !== 'string' ||
-      !email.includes('@') ||
-      (!wantsDefaultPassword && (typeof password !== 'string' || password.length < 8))
-    ) {
+    if (typeof name !== 'string' || !name.trim()) {
       res.status(400).json({
-        error: 'Nome completo, e-mail válido e palavra-passe (mín. 8 caracteres ou padrão) são obrigatórios.'
+        error: 'O nome completo é obrigatório.'
       });
       return;
     }
 
-    const meta = resolveStaffRoleMetadata(accessRole, name);
+    if (hasEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
+      res.status(400).json({
+        error: 'O formato do e-mail informado é inválido.'
+      });
+      return;
+    }
+
+    if (!wantsDefaultPassword && (typeof password !== 'string' || password.length < 8)) {
+      res.status(400).json({
+        error: 'A palavra-passe deve ter pelo menos 8 caracteres (ou utilize a palavra-passe padrão).'
+      });
+      return;
+    }
+
+    const meta = resolveStaffRoleMetadata(accessRole, name, guardianRelationship);
+    const finalEmail = hasEmail ? rawEmail : buildPendingEmail(meta.formattedName);
+    const missingEmail = !hasEmail;
 
     try {
       const supabase = getSupabaseClient();
@@ -791,32 +990,63 @@ export function createApiRouter(): Router {
         ? hashProvisionalPassword(effectivePassword)
         : hashPassword(effectivePassword);
 
-      const { data, error } = await supabase
+      const baseInsertPayload = {
+        name: meta.formattedName,
+        email: finalEmail,
+        password_hash: storedHash,
+        role: meta.portalRole,
+        title: meta.roleTitle,
+        avatar_letter: meta.formattedName.charAt(0).toUpperCase(),
+        nif: typeof nif === 'string' && nif.trim() ? nif.trim() : null,
+        phone: typeof phone === 'string' && phone.trim() ? phone.trim() : null,
+        access_level: meta.accessLevel,
+        department: meta.department,
+        two_factor_enabled: true,
+        status: 'Ativo',
+        last_access: missingEmail
+          ? 'Cadastro incompleto (falta e-mail)'
+          : isProvisional
+          ? 'Aguarda 1.º acesso (Palavra-passe padrão)'
+          : 'Conta criada (Pronta para login)'
+      };
+
+      const selectCols =
+        'id, name, email, role, title, avatar_letter, nif, phone, access_level, department, two_factor_enabled, status, last_access, created_at';
+
+      let { data, error } = await supabase
         .from('portal_users')
         .insert({
-          name: meta.formattedName,
-          email: email.trim().toLowerCase(),
-          password_hash: storedHash,
-          role: meta.portalRole,
-          title: meta.roleTitle,
-          avatar_letter: meta.formattedName.charAt(0).toUpperCase(),
-          nif: typeof nif === 'string' && nif.trim() ? nif.trim() : null,
-          phone: typeof phone === 'string' && phone.trim() ? phone.trim() : null,
-          access_level: meta.accessLevel,
-          department: meta.department,
-          two_factor_enabled: true,
-          status: 'Ativo',
-          last_access: isProvisional
-            ? 'Aguarda 1.º acesso (Palavra-passe padrão)'
-            : 'Conta criada (Pronta para login)'
+          ...baseInsertPayload,
+          guardian_relationship: meta.guardianRelationship
         })
-        .select('id, name, email, role, title, avatar_letter, nif, phone, access_level, department, two_factor_enabled, status, last_access, created_at')
+        .select(selectCols)
         .single();
 
+      if (error && isMissingRelationshipColumnError(error)) {
+        const retry = await supabase
+          .from('portal_users')
+          .insert(baseInsertPayload)
+          .select(selectCols)
+          .single();
+        data = retry.data;
+        error = retry.error;
+      }
+
       if (error) throw error;
+
+      if (data?.id && meta.guardianRelationship) {
+        await saveRelationshipEntries(supabase, {
+          users: { [String(data.id)]: meta.guardianRelationship }
+        });
+      }
+
       res.status(201).json({
-        staff: data,
+        staff: {
+          ...data,
+          guardian_relationship: meta.guardianRelationship
+        },
         isProvisional,
+        missingEmail,
         temporaryPassword:
           isProvisional && (wantsDefaultPassword || effectivePassword === defaultInfo.password)
             ? defaultInfo.password
@@ -834,19 +1064,22 @@ export function createApiRouter(): Router {
       email,
       password,
       accessRole,
+      guardianRelationship,
       nif,
       phone,
       resetToDefaultPassword,
       requirePasswordChange
     } = req.body ?? {};
 
-    if (
-      typeof name !== 'string' ||
-      !name.trim() ||
-      typeof email !== 'string' ||
-      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())
-    ) {
-      res.status(400).json({ error: 'Nome completo e e-mail válido são obrigatórios.' });
+    if (typeof name !== 'string' || !name.trim()) {
+      res.status(400).json({ error: 'O nome completo é obrigatório.' });
+      return;
+    }
+
+    const rawEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    const hasEmail = rawEmail.length > 0;
+    if (hasEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
+      res.status(400).json({ error: 'O formato do e-mail informado é inválido.' });
       return;
     }
 
@@ -857,7 +1090,7 @@ export function createApiRouter(): Router {
       return;
     }
 
-    const meta = resolveStaffRoleMetadata(accessRole, name);
+    const meta = resolveStaffRoleMetadata(accessRole, name, guardianRelationship);
 
     if (req.user?.id === id && (meta.portalRole !== 'admin' || meta.accessLevel === 'Direcção Pedagógica')) {
       res.status(400).json({
@@ -873,56 +1106,107 @@ export function createApiRouter(): Router {
       return;
     }
 
-    const updates: Record<string, unknown> = {
-      name: meta.formattedName,
-      email: email.trim().toLowerCase(),
-      role: meta.portalRole,
-      title: meta.roleTitle,
-      avatar_letter: meta.formattedName.charAt(0).toUpperCase(),
-      nif: typeof nif === 'string' && nif.trim() ? nif.trim() : null,
-      phone: typeof phone === 'string' && phone.trim() ? phone.trim() : null,
-      access_level: meta.accessLevel,
-      department: meta.department
-    };
-
     try {
       const supabase = getSupabaseClient();
+      const { data: existingUser, error: existingErr } = await supabase
+        .from('portal_users')
+        .select('id, email, last_access')
+        .eq('id', id)
+        .maybeSingle();
+
+      if (existingErr) throw existingErr;
+      if (!existingUser) {
+        res.status(404).json({ error: 'Utilizador não encontrado.' });
+        return;
+      }
+
+      const resolvedEmail = hasEmail
+        ? rawEmail
+        : isPendingGeneratedEmail(existingUser.email)
+        ? existingUser.email
+        : buildPendingEmail(meta.formattedName);
+
+      const baseUpdates: Record<string, unknown> = {
+        name: meta.formattedName,
+        email: resolvedEmail,
+        role: meta.portalRole,
+        title: meta.roleTitle,
+        avatar_letter: meta.formattedName.charAt(0).toUpperCase(),
+        nif: typeof nif === 'string' && nif.trim() ? nif.trim() : null,
+        phone: typeof phone === 'string' && phone.trim() ? phone.trim() : null,
+        access_level: meta.accessLevel,
+        department: meta.department
+      };
+
+      if (hasEmail && !isPendingGeneratedEmail(resolvedEmail) && typeof existingUser.last_access === 'string' && existingUser.last_access.includes('Cadastro incompleto')) {
+        baseUpdates.last_access = 'Aguarda 1.º acesso (Palavra-passe padrão)';
+      }
+
       let isProvisional = false;
       let temporaryPassword: string | undefined;
 
       if (wantsDefaultReset) {
         const defaultInfo = await ensureDefaultPortalPassword(supabase);
-        updates.password_hash = hashProvisionalPassword(defaultInfo.password);
-        updates.last_access = 'Aguarda 1.º acesso (Palavra-passe padrão)';
+        baseUpdates.password_hash = hashProvisionalPassword(defaultInfo.password);
+        baseUpdates.last_access = 'Aguarda 1.º acesso (Palavra-passe padrão)';
         isProvisional = true;
         temporaryPassword = defaultInfo.password;
       } else if (trimmedPassword.length >= 8) {
         const defaultInfo = await ensureDefaultPortalPassword(supabase);
         isProvisional = Boolean(requirePasswordChange || trimmedPassword === defaultInfo.password);
-        updates.password_hash = isProvisional
+        baseUpdates.password_hash = isProvisional
           ? hashProvisionalPassword(trimmedPassword)
           : hashPassword(trimmedPassword);
         if (isProvisional) {
-          updates.last_access = 'Aguarda 1.º acesso (Palavra-passe padrão)';
+          baseUpdates.last_access = 'Aguarda 1.º acesso (Palavra-passe padrão)';
           if (trimmedPassword === defaultInfo.password) {
             temporaryPassword = defaultInfo.password;
           }
         }
       }
 
-      const { data, error } = await supabase
+      const selectCols =
+        'id, name, email, role, title, avatar_letter, nif, phone, access_level, department, two_factor_enabled, status, last_access, created_at';
+
+      let { data, error } = await supabase
         .from('portal_users')
-        .update(updates)
+        .update({
+          ...baseUpdates,
+          guardian_relationship: meta.guardianRelationship
+        })
         .eq('id', id)
-        .select('id, name, email, role, title, avatar_letter, nif, phone, access_level, department, two_factor_enabled, status, last_access, created_at')
+        .select(selectCols)
         .maybeSingle();
+
+      if (error && isMissingRelationshipColumnError(error)) {
+        const retry = await supabase
+          .from('portal_users')
+          .update(baseUpdates)
+          .eq('id', id)
+          .select(selectCols)
+          .maybeSingle();
+        data = retry.data;
+        error = retry.error;
+      }
 
       if (error) throw error;
       if (!data) {
         res.status(404).json({ error: 'Utilizador não encontrado.' });
         return;
       }
-      res.json({ staff: data, isProvisional, temporaryPassword });
+
+      await saveRelationshipEntries(supabase, {
+        users: { [String(data.id)]: meta.guardianRelationship }
+      });
+
+      res.json({
+        staff: {
+          ...data,
+          guardian_relationship: meta.guardianRelationship
+        },
+        isProvisional,
+        temporaryPassword
+      });
     } catch (error) {
       sendDbError(res, error, 'Erro ao atualizar dados do utilizador.');
     }
@@ -957,55 +1241,101 @@ export function createApiRouter(): Router {
   });
 
   router.post('/admin/students', requireAuth, requireRole(['admin']), requireDirectionScope(['geral', 'pedagogica']), async (req: AuthRequest, res) => {
-    const { name, classroomName, age, responsibleName, guardianEmail, allergies, medications } = req.body ?? {};
-    if (
-      typeof name !== 'string' ||
-      !name.trim() ||
-      typeof classroomName !== 'string' ||
-      !classroomName.trim() ||
-      typeof age !== 'string' ||
-      !age.trim() ||
-      typeof responsibleName !== 'string' ||
-      !responsibleName.trim()
-    ) {
-      res.status(400).json({ error: 'Nome da criança, turma, idade e responsável são obrigatórios.' });
+    const {
+      name,
+      classroomName,
+      age,
+      responsibleName,
+      guardianRelationship,
+      guardianEmail,
+      allergies,
+      medications
+    } = req.body ?? {};
+    if (typeof name !== 'string' || !name.trim()) {
+      res.status(400).json({ error: 'O nome da criança é obrigatório.' });
       return;
     }
 
+    const rawClassroom = typeof classroomName === 'string' ? classroomName.trim().slice(0, 100) : '';
+    const isRealClassroom = Boolean(rawClassroom && rawClassroom.toLowerCase() !== 'a definir');
+    const finalClassroomName = isRealClassroom ? rawClassroom : 'A definir';
+    const finalAge = typeof age === 'string' && age.trim() ? age.trim().slice(0, 60) : 'Não informada';
+    const finalRelationship = normalizeRelationshipInput(guardianRelationship);
+    const cleanGuardianEmail = typeof guardianEmail === 'string' ? guardianEmail.trim().toLowerCase() : '';
+    if (cleanGuardianEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanGuardianEmail)) {
+      res.status(400).json({ error: 'O e-mail do encarregado tem formato inválido.' });
+      return;
+    }
+
+    const derivedResponsible = cleanGuardianEmail ? deriveNameFromEmailAddress(cleanGuardianEmail) : '';
+    const finalResponsible = (
+      typeof responsibleName === 'string' && responsibleName.trim()
+        ? responsibleName.trim()
+        : derivedResponsible || 'A definir'
+    ).slice(0, 140);
+
     try {
       const supabase = getSupabaseClient();
-      const [{ data: cls }, { count: studentCount }, guardianRes] = await Promise.all([
-        supabase.from('classrooms').select('id, cycle, lead_teacher, enrolled').eq('name', classroomName.trim()).maybeSingle(),
+      const [classroomRes, { count: studentCount }, guardianRes] = await Promise.all([
+        isRealClassroom
+          ? supabase.from('classrooms').select('id, cycle, lead_teacher, enrolled').eq('name', finalClassroomName).maybeSingle()
+          : Promise.resolve({ data: null, error: null }),
         supabase.from('students').select('id', { count: 'exact', head: true }),
-        typeof guardianEmail === 'string' && guardianEmail.includes('@')
-          ? supabase.from('portal_users').select('id').eq('email', guardianEmail.trim().toLowerCase()).maybeSingle()
+        cleanGuardianEmail
+          ? supabase.from('portal_users').select('id').eq('email', cleanGuardianEmail).maybeSingle()
           : Promise.resolve({ data: null, error: null })
       ]);
 
+      const cls = classroomRes.data;
       const nextNumber = (studentCount ?? 0) + 1;
-      const teacherName = cls?.lead_teacher ? formatEducatorNameServer(cls.lead_teacher) : 'Tia Clara Marques';
+      const teacherName = cls?.lead_teacher
+        ? formatEducatorNameServer(cls.lead_teacher)
+        : isRealClassroom
+        ? 'Tia Clara Marques'
+        : 'A definir';
 
-      const { data, error } = await supabase
+      const baseStudentInsert = {
+        student_number: nextNumber,
+        name: name.trim().slice(0, 140),
+        classroom_id: cls?.id || null,
+        classroom_name: finalClassroomName,
+        cycle: cls?.cycle || 'Creche & Educação Infantil',
+        age: finalAge,
+        avatar_letter: name.trim().charAt(0).toUpperCase() || 'C',
+        status: 'Presente',
+        guardian_user_id: guardianRes.data?.id || null,
+        responsible_name: finalResponsible,
+        teacher_name: teacherName,
+        allergies: Array.isArray(allergies) ? allergies.map(String).filter(Boolean) : [],
+        medications: Array.isArray(medications) ? medications.map(String).filter(Boolean) : []
+      };
+
+      let { data, error } = await supabase
         .from('students')
         .insert({
-          student_number: nextNumber,
-          name: name.trim(),
-          classroom_id: cls?.id || null,
-          classroom_name: classroomName.trim(),
-          cycle: cls?.cycle || 'Creche & Educação Infantil',
-          age: age.trim(),
-          avatar_letter: name.trim().charAt(0).toUpperCase(),
-          status: 'Presente',
-          guardian_user_id: guardianRes.data?.id || null,
-          responsible_name: responsibleName.trim(),
-          teacher_name: teacherName,
-          allergies: Array.isArray(allergies) ? allergies.map(String).filter(Boolean) : [],
-          medications: Array.isArray(medications) ? medications.map(String).filter(Boolean) : []
+          ...baseStudentInsert,
+          guardian_relationship: finalRelationship
         })
         .select('*')
         .single();
 
+      if (error && isMissingRelationshipColumnError(error)) {
+        const retry = await supabase
+          .from('students')
+          .insert(baseStudentInsert)
+          .select('*')
+          .single();
+        data = retry.data;
+        error = retry.error;
+      }
+
       if (error) throw error;
+
+      if (data?.id && finalRelationship) {
+        await saveRelationshipEntries(supabase, {
+          students: { [String(data.id)]: finalRelationship }
+        });
+      }
 
       if (cls?.id) {
         await supabase
@@ -1014,9 +1344,904 @@ export function createApiRouter(): Router {
           .eq('id', cls.id);
       }
 
-      res.status(201).json({ student: data });
+      res.status(201).json({
+        student: {
+          ...data,
+          guardian_relationship: finalRelationship
+        }
+      });
     } catch (error) {
       sendDbError(res, error, 'Erro ao matricular criança.');
+    }
+  });
+
+  router.patch('/admin/students/:id', requireAuth, requireRole(['admin']), requireDirectionScope(['geral', 'pedagogica']), async (req: AuthRequest, res) => {
+    const { id } = req.params;
+    const {
+      name,
+      classroomName,
+      age,
+      responsibleName,
+      guardianRelationship,
+      guardianEmail,
+      allergies,
+      medications
+    } = req.body ?? {};
+
+    if (typeof name !== 'string' || !name.trim()) {
+      res.status(400).json({ error: 'O nome da criança é obrigatório.' });
+      return;
+    }
+
+    const cleanGuardianEmail = typeof guardianEmail === 'string' ? guardianEmail.trim().toLowerCase() : '';
+    if (cleanGuardianEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanGuardianEmail)) {
+      res.status(400).json({ error: 'O e-mail do encarregado tem formato inválido.' });
+      return;
+    }
+
+    const rawClassroom = typeof classroomName === 'string' ? classroomName.trim().slice(0, 100) : '';
+    const isRealClassroom = Boolean(rawClassroom && rawClassroom.toLowerCase() !== 'a definir');
+    const finalClassroomName = isRealClassroom ? rawClassroom : 'A definir';
+    const finalAge = typeof age === 'string' && age.trim() ? age.trim().slice(0, 60) : 'Não informada';
+    const finalRelationship = normalizeRelationshipInput(guardianRelationship);
+    const derivedResponsible = cleanGuardianEmail ? deriveNameFromEmailAddress(cleanGuardianEmail) : '';
+    const finalResponsible = (
+      typeof responsibleName === 'string' && responsibleName.trim()
+        ? responsibleName.trim()
+        : derivedResponsible || 'A definir'
+    ).slice(0, 140);
+
+    try {
+      const supabase = getSupabaseClient();
+      const { data: existingStudent, error: existingErr } = await supabase
+        .from('students')
+        .select('*')
+        .eq('id', id)
+        .maybeSingle();
+
+      if (existingErr) throw existingErr;
+      if (!existingStudent) {
+        res.status(404).json({ error: 'Criança não encontrada.' });
+        return;
+      }
+
+      const [classroomRes, guardianRes] = await Promise.all([
+        isRealClassroom
+          ? supabase
+              .from('classrooms')
+              .select('id, name, cycle, lead_teacher, enrolled')
+              .eq('name', finalClassroomName)
+              .maybeSingle()
+          : Promise.resolve({ data: null, error: null }),
+        cleanGuardianEmail
+          ? supabase.from('portal_users').select('id').eq('email', cleanGuardianEmail).maybeSingle()
+          : Promise.resolve({ data: null, error: null })
+      ]);
+
+      const targetCls = classroomRes.data;
+      const teacherName = targetCls?.lead_teacher
+        ? formatEducatorNameServer(targetCls.lead_teacher)
+        : isRealClassroom
+        ? existingStudent.teacher_name && existingStudent.teacher_name !== 'A definir'
+          ? existingStudent.teacher_name
+          : 'Tia Clara Marques'
+        : 'A definir';
+
+      const baseUpdates: Record<string, unknown> = {
+        name: name.trim().slice(0, 140),
+        avatar_letter: name.trim().charAt(0).toUpperCase() || 'C',
+        classroom_id: targetCls?.id || null,
+        classroom_name: targetCls?.name || finalClassroomName,
+        cycle: targetCls?.cycle || existingStudent.cycle || 'Creche & Educação Infantil',
+        age: finalAge,
+        responsible_name: finalResponsible,
+        teacher_name: teacherName,
+        guardian_user_id: cleanGuardianEmail
+          ? guardianRes.data?.id || existingStudent.guardian_user_id || null
+          : existingStudent.guardian_user_id || null,
+        allergies: Array.isArray(allergies)
+          ? allergies.map(String).filter(Boolean).slice(0, 15)
+          : existingStudent.allergies ?? [],
+        medications: Array.isArray(medications)
+          ? medications.map(String).filter(Boolean).slice(0, 15)
+          : existingStudent.medications ?? []
+      };
+
+      let { data, error } = await supabase
+        .from('students')
+        .update({
+          ...baseUpdates,
+          guardian_relationship: finalRelationship
+        })
+        .eq('id', id)
+        .select('*')
+        .maybeSingle();
+
+      if (error && isMissingRelationshipColumnError(error)) {
+        const retry = await supabase
+          .from('students')
+          .update(baseUpdates)
+          .eq('id', id)
+          .select('*')
+          .maybeSingle();
+        data = retry.data;
+        error = retry.error;
+      }
+
+      if (error) throw error;
+      if (!data) {
+        res.status(404).json({ error: 'Criança não encontrada.' });
+        return;
+      }
+
+      await saveRelationshipEntries(supabase, {
+        students: { [String(data.id)]: finalRelationship }
+      });
+
+      const oldClassId = existingStudent.classroom_id ? String(existingStudent.classroom_id) : null;
+      const newClassId = targetCls?.id ? String(targetCls.id) : null;
+      if (oldClassId !== newClassId) {
+        if (oldClassId) {
+          const { data: oldCls } = await supabase
+            .from('classrooms')
+            .select('id, enrolled')
+            .eq('id', oldClassId)
+            .maybeSingle();
+          if (oldCls) {
+            await supabase
+              .from('classrooms')
+              .update({ enrolled: Math.max(0, (oldCls.enrolled ?? 0) - 1) })
+              .eq('id', oldCls.id);
+          }
+        }
+        if (newClassId && targetCls) {
+          await supabase
+            .from('classrooms')
+            .update({ enrolled: (targetCls.enrolled ?? 0) + 1 })
+            .eq('id', newClassId);
+        }
+      }
+
+      res.json({
+        student: {
+          ...data,
+          guardian_relationship: finalRelationship
+        }
+      });
+    } catch (error) {
+      sendDbError(res, error, 'Erro ao atualizar dados da criança.');
+    }
+  });
+
+  const normalizeExcelLookupKey = (raw: string): string =>
+    raw
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  router.post('/admin/students/batch', requireAuth, requireRole(['admin']), requireDirectionScope(['geral', 'pedagogica']), async (req: AuthRequest, res) => {
+    const { classroomId, classroomName, students: rawStudents } = req.body ?? {};
+    if (!Array.isArray(rawStudents) || rawStudents.length === 0) {
+      res.status(400).json({ error: 'Informe pelo menos uma criança para matricular na turma.' });
+      return;
+    }
+    if (rawStudents.length > 200) {
+      res.status(400).json({ error: 'Máximo de 200 crianças por matrícula em massa.' });
+      return;
+    }
+
+    const reqClassId = typeof classroomId === 'string' && classroomId.trim() ? classroomId.trim() : '';
+    const reqClassName = typeof classroomName === 'string' ? classroomName.trim().slice(0, 100) : '';
+    const isPlaceholderClass =
+      !reqClassId && (!reqClassName || normalizeExcelLookupKey(reqClassName) === 'a definir');
+
+    // Validate any non-empty guardian emails before touching DB
+    for (let idx = 0; idx < rawStudents.length; idx += 1) {
+      const item = rawStudents[idx];
+      if (!item || typeof item !== 'object') continue;
+      const gEmail =
+        typeof (item as { guardianEmail?: unknown }).guardianEmail === 'string'
+          ? (item as { guardianEmail: string }).guardianEmail.trim().toLowerCase()
+          : '';
+      if (gEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(gEmail)) {
+        res.status(400).json({ error: `O e-mail do encarregado na linha ${idx + 1} tem formato inválido.` });
+        return;
+      }
+    }
+
+    try {
+      const supabase = getSupabaseClient();
+      const [classroomRes, existingStudentsRes, usersRes] = await Promise.all([
+        reqClassId
+          ? supabase
+              .from('classrooms')
+              .select('id, name, cycle, lead_teacher, enrolled')
+              .eq('id', reqClassId)
+              .maybeSingle()
+          : !isPlaceholderClass
+          ? supabase
+              .from('classrooms')
+              .select('id, name, cycle, lead_teacher, enrolled')
+              .eq('name', reqClassName)
+              .maybeSingle()
+          : Promise.resolve({ data: null, error: null }),
+        supabase.from('students').select('id, name, classroom_name, student_number'),
+        supabase.from('portal_users').select('id, email, name, role')
+      ]);
+
+      if (classroomRes.error) throw classroomRes.error;
+      if (existingStudentsRes.error) throw existingStudentsRes.error;
+      if (usersRes.error) throw usersRes.error;
+
+      if (reqClassId && !classroomRes.data) {
+        res.status(404).json({ error: 'Turma selecionada não encontrada.' });
+        return;
+      }
+
+      const cls = classroomRes.data;
+      const resolvedClassName = cls?.name || (isPlaceholderClass ? 'A definir' : reqClassName);
+      const teacherName = cls?.lead_teacher
+        ? formatEducatorNameServer(cls.lead_teacher)
+        : resolvedClassName !== 'A definir'
+        ? 'Tia Clara Marques'
+        : 'A definir';
+      const cycle = cls?.cycle || 'Creche & Educação Infantil';
+
+      const emailToUserId = new Map<string, string>();
+      const nameToGuardianUserId = new Map<string, string>();
+      for (const u of usersRes.data ?? []) {
+        if (typeof u.email === 'string' && u.id) {
+          emailToUserId.set(u.email.trim().toLowerCase(), String(u.id));
+        }
+        if (u.role === 'pais' && typeof u.name === 'string' && u.name.trim() && u.id) {
+          nameToGuardianUserId.set(normalizeExcelLookupKey(u.name), String(u.id));
+        }
+      }
+
+      const existingStudentKeys = new Set<string>();
+      let nextStudentNumber = 0;
+      for (const st of existingStudentsRes.data ?? []) {
+        const num = Number(st.student_number) || 0;
+        if (num > nextStudentNumber) nextStudentNumber = num;
+        existingStudentKeys.add(
+          `${normalizeExcelLookupKey(String(st.name || ''))}|${normalizeExcelLookupKey(String(st.classroom_name || ''))}`
+        );
+      }
+
+      const toInsert: Array<Record<string, unknown>> = [];
+      const rowRelationships: Array<string | null> = [];
+      let skippedCount = 0;
+
+      for (const item of rawStudents) {
+        if (!item || typeof item !== 'object') continue;
+        const st = item as {
+          name?: unknown;
+          age?: unknown;
+          responsibleName?: unknown;
+          guardianRelationship?: unknown;
+          guardianEmail?: unknown;
+          allergies?: unknown;
+          medications?: unknown;
+        };
+
+        const stName = typeof st.name === 'string' ? st.name.trim().slice(0, 140) : '';
+        if (!stName) {
+          skippedCount += 1;
+          continue;
+        }
+
+        const dedupKey = `${normalizeExcelLookupKey(stName)}|${normalizeExcelLookupKey(resolvedClassName)}`;
+        if (existingStudentKeys.has(dedupKey)) {
+          skippedCount += 1;
+          continue;
+        }
+        existingStudentKeys.add(dedupKey);
+        nextStudentNumber += 1;
+
+        const stAge =
+          typeof st.age === 'string' && st.age.trim() ? st.age.trim().slice(0, 60) : 'Não informada';
+        const gEmail = typeof st.guardianEmail === 'string' ? st.guardianEmail.trim().toLowerCase() : '';
+        const derivedResp = gEmail ? deriveNameFromEmailAddress(gEmail) : '';
+        const respName = (
+          typeof st.responsibleName === 'string' && st.responsibleName.trim()
+            ? st.responsibleName.trim()
+            : derivedResp || 'A definir'
+        ).slice(0, 140);
+        const rel = normalizeRelationshipInput(st.guardianRelationship);
+
+        const respKey =
+          normalizeExcelLookupKey(respName) !== 'a definir' ? normalizeExcelLookupKey(respName) : '';
+        const guardianUserId = gEmail
+          ? emailToUserId.get(gEmail) ?? null
+          : respKey
+          ? nameToGuardianUserId.get(respKey) ?? null
+          : null;
+
+        rowRelationships.push(rel);
+        toInsert.push({
+          student_number: nextStudentNumber,
+          name: stName,
+          classroom_id: cls?.id || null,
+          classroom_name: resolvedClassName,
+          cycle,
+          age: stAge,
+          avatar_letter: stName.charAt(0).toUpperCase() || 'C',
+          status: 'Presente',
+          guardian_user_id: guardianUserId,
+          responsible_name: respName,
+          guardian_relationship: rel,
+          teacher_name: teacherName,
+          allergies: Array.isArray(st.allergies) ? st.allergies.map(String).filter(Boolean).slice(0, 15) : [],
+          medications: Array.isArray(st.medications) ? st.medications.map(String).filter(Boolean).slice(0, 15) : []
+        });
+      }
+
+      if (toInsert.length === 0) {
+        res.status(400).json({
+          error: 'Nenhuma criança nova válida para matricular (nomes em falta ou já matriculadas nesta turma).'
+        });
+        return;
+      }
+
+      let { data: insertedStudents, error: insertError } = await supabase
+        .from('students')
+        .insert(toInsert)
+        .select('*');
+
+      if (insertError && isMissingRelationshipColumnError(insertError)) {
+        const sanitized = toInsert.map(({ guardian_relationship: _omitted, ...rest }) => rest);
+        const retry = await supabase.from('students').insert(sanitized).select('*');
+        insertedStudents = retry.data;
+        insertError = retry.error;
+      }
+
+      if (insertError) throw insertError;
+
+      const relEntries: Record<string, string | null> = {};
+      const enrichedInserted = (insertedStudents ?? []).map((row, idx) => {
+        const rel = rowRelationships[idx] ?? null;
+        if (row.id && rel) {
+          relEntries[String(row.id)] = rel;
+        }
+        return {
+          ...row,
+          guardian_relationship: rel
+        };
+      });
+
+      if (Object.keys(relEntries).length > 0) {
+        await saveRelationshipEntries(supabase, { students: relEntries });
+      }
+
+      const createdCount = enrichedInserted.length;
+      if (cls?.id && createdCount > 0) {
+        await supabase
+          .from('classrooms')
+          .update({ enrolled: (cls.enrolled ?? 0) + createdCount })
+          .eq('id', cls.id);
+      }
+
+      res.status(201).json({
+        createdCount,
+        skippedCount,
+        classroomName: resolvedClassName,
+        students: enrichedInserted
+      });
+    } catch (error) {
+      sendDbError(res, error, 'Erro ao matricular crianças em massa na turma.');
+    }
+  });
+
+  router.get('/admin/bulk-import/template', requireAuth, requireRole(['admin']), requireDirectionScope(['geral']), async (_req: AuthRequest, res) => {
+    try {
+      let classroomNames: string[] = [];
+      if (isSupabaseConfigured()) {
+        const supabase = getSupabaseClient();
+        const { data } = await supabase.from('classrooms').select('name').order('name', { ascending: true }).limit(5);
+        classroomNames = (data ?? []).map((c: { name: string }) => c.name).filter(Boolean);
+      }
+      const buffer = await generateStudentsGuardiansTemplateBuffer(classroomNames);
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      );
+      res.setHeader(
+        'Content-Disposition',
+        'attachment; filename="modelo-cadastro-alunos-encarregados-mayelin.xlsx"'
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(buffer);
+    } catch (error) {
+      console.error('Failed to generate Excel template:', error);
+      res.status(500).json({ error: 'Erro ao gerar modelo Excel.' });
+    }
+  });
+
+  router.post('/admin/bulk-import/parse', requireAuth, requireRole(['admin']), requireDirectionScope(['geral']), async (req: AuthRequest, res) => {
+    const { filename, contentBase64 } = req.body ?? {};
+    if (typeof filename !== 'string' || !filename.trim() || typeof contentBase64 !== 'string' || !contentBase64.trim()) {
+      res.status(400).json({ error: 'Selecione um ficheiro Excel (.xlsx) ou CSV válido.' });
+      return;
+    }
+
+    try {
+      const parsed = await parseExcelOrCsvUpload(filename, contentBase64);
+      const supabase = getSupabaseClient();
+
+      const [classroomsRes, usersRes, studentsRes] = await Promise.all([
+        supabase.from('classrooms').select('id, name, cycle, lead_teacher, enrolled'),
+        supabase.from('portal_users').select('id, email, name, role'),
+        supabase.from('students').select('id, name, classroom_name')
+      ]);
+
+      if (classroomsRes.error) throw classroomsRes.error;
+      if (usersRes.error) throw usersRes.error;
+      if (studentsRes.error) throw studentsRes.error;
+
+      const classroomByKey = new Map<string, { id: string; name: string; cycle: string; lead_teacher: string }>();
+      for (const cls of classroomsRes.data ?? []) {
+        classroomByKey.set(normalizeExcelLookupKey(String(cls.name || '')), cls);
+      }
+
+      const existingUsersByEmail = new Map<string, { id: string; email: string; name: string; role: string }>();
+      const existingGuardiansByName = new Map<string, { id: string; email: string; name: string; role: string }>();
+      for (const u of usersRes.data ?? []) {
+        if (typeof u.email === 'string') {
+          existingUsersByEmail.set(u.email.trim().toLowerCase(), u);
+        }
+        if (u.role === 'pais' && typeof u.name === 'string' && u.name.trim()) {
+          existingGuardiansByName.set(normalizeExcelLookupKey(u.name), u);
+        }
+      }
+
+      const existingStudentKeys = new Set<string>();
+      for (const st of studentsRes.data ?? []) {
+        existingStudentKeys.add(
+          `${normalizeExcelLookupKey(String(st.name || ''))}|${normalizeExcelLookupKey(String(st.classroom_name || ''))}`
+        );
+      }
+
+      const seenUploadStudentKeys = new Set<string>();
+      const missingClassroomsSet = new Set<string>();
+
+      const guardians = parsed.guardians.map((g) => {
+        const existingByEmail = g.email ? existingUsersByEmail.get(g.email.toLowerCase()) : undefined;
+        const existingByName =
+          !existingByEmail && !g.email && g.name
+            ? existingGuardiansByName.get(normalizeExcelLookupKey(g.name))
+            : undefined;
+        const existingUser = existingByEmail ?? existingByName;
+        return {
+          ...g,
+          alreadyExists: Boolean(existingUser),
+          existingUserId: existingUser?.id ?? null,
+          existingRole: existingUser?.role ?? null
+        };
+      });
+
+      const guardiansWillCreateEmails = new Set(
+        guardians.filter((g) => g.valid && !g.alreadyExists && g.email).map((g) => g.email.toLowerCase())
+      );
+      const guardiansWillCreateNoEmailNames = new Set(
+        guardians
+          .filter((g) => g.valid && !g.alreadyExists && !g.email && g.name)
+          .map((g) => normalizeExcelLookupKey(g.name))
+      );
+
+      const students = parsed.students.map((st) => {
+        const isPlaceholderClass =
+          !st.classroomName || normalizeExcelLookupKey(st.classroomName) === 'a definir';
+        const matchedCls = !isPlaceholderClass
+          ? classroomByKey.get(normalizeExcelLookupKey(st.classroomName))
+          : undefined;
+        const resolvedClassName = matchedCls?.name || st.classroomName || 'A definir';
+        if (!isPlaceholderClass && !matchedCls) {
+          missingClassroomsSet.add(st.classroomName);
+        }
+
+        const dedupKey = `${normalizeExcelLookupKey(st.name)}|${normalizeExcelLookupKey(resolvedClassName)}`;
+        const alreadyInDb = existingStudentKeys.has(dedupKey);
+        const duplicateInFile = seenUploadStudentKeys.has(dedupKey);
+        if (st.name && resolvedClassName) {
+          seenUploadStudentKeys.add(dedupKey);
+        }
+
+        const alreadyExists = alreadyInDb || duplicateInFile;
+        const emailLower = st.guardianEmail.toLowerCase();
+        const respNameKey =
+          st.responsibleName && normalizeExcelLookupKey(st.responsibleName) !== 'a definir'
+            ? normalizeExcelLookupKey(st.responsibleName)
+            : '';
+        let guardianAccountStatus: 'existing' | 'will_create' | 'incomplete_no_email' | 'no_email' = 'no_email';
+        if (emailLower) {
+          if (existingUsersByEmail.has(emailLower)) {
+            guardianAccountStatus = 'existing';
+          } else if (guardiansWillCreateEmails.has(emailLower)) {
+            guardianAccountStatus = 'will_create';
+          }
+        } else if (respNameKey) {
+          if (existingGuardiansByName.has(respNameKey)) {
+            guardianAccountStatus = 'existing';
+          } else if (guardiansWillCreateNoEmailNames.has(respNameKey)) {
+            guardianAccountStatus = 'incomplete_no_email';
+          }
+        }
+
+        return {
+          ...st,
+          matchedClassroomId: matchedCls?.id ?? null,
+          matchedClassroomName: matchedCls?.name ?? null,
+          classroomExists: Boolean(matchedCls),
+          alreadyExists,
+          duplicateReason: alreadyInDb
+            ? 'Já matriculado nesta turma'
+            : duplicateInFile
+            ? 'Duplicado no ficheiro'
+            : null,
+          guardianAccountStatus
+        };
+      });
+
+      const warnings = [...parsed.warnings];
+      if (missingClassroomsSet.size > 0) {
+        warnings.push(
+          `Turmas não encontradas no sistema (${Array.from(missingClassroomsSet).join(', ')}). Pode associar a uma turma existente na tabela abaixo antes de importar.`
+        );
+      }
+
+      res.json({
+        fileType: parsed.fileType,
+        sheetsFound: parsed.sheetsFound,
+        guardians,
+        students,
+        warnings
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Erro ao processar ficheiro Excel.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  router.post('/admin/bulk-import/commit', requireAuth, requireRole(['admin']), requireDirectionScope(['geral']), async (req: AuthRequest, res) => {
+    const {
+      guardians: rawGuardians = [],
+      students: rawStudents = [],
+      createGuardianAccounts = true
+    } = req.body ?? {};
+
+    if (!Array.isArray(rawGuardians) || !Array.isArray(rawStudents)) {
+      res.status(400).json({ error: 'Dados de importação inválidos.' });
+      return;
+    }
+
+    if (rawGuardians.length > MAX_EXCEL_ROWS || rawStudents.length > MAX_EXCEL_ROWS) {
+      res.status(400).json({ error: `Máximo de ${MAX_EXCEL_ROWS} registos por importação.` });
+      return;
+    }
+
+    if (rawGuardians.length === 0 && rawStudents.length === 0) {
+      res.status(400).json({ error: 'Selecione pelo menos um aluno ou encarregado para importar.' });
+      return;
+    }
+
+    try {
+      const supabase = getSupabaseClient();
+      const [classroomsRes, existingUsersRes, existingStudentsRes] = await Promise.all([
+        supabase.from('classrooms').select('id, name, cycle, lead_teacher, enrolled'),
+        supabase.from('portal_users').select('id, email, name, role'),
+        supabase.from('students').select('id, name, classroom_name, student_number')
+      ]);
+
+      if (classroomsRes.error) throw classroomsRes.error;
+      if (existingUsersRes.error) throw existingUsersRes.error;
+      if (existingStudentsRes.error) throw existingStudentsRes.error;
+
+      const emailToUserId = new Map<string, string>();
+      const nameToGuardianUserId = new Map<string, string>();
+      for (const u of existingUsersRes.data ?? []) {
+        if (typeof u.email === 'string' && u.id) {
+          emailToUserId.set(u.email.trim().toLowerCase(), String(u.id));
+        }
+        if (u.role === 'pais' && typeof u.name === 'string' && u.name.trim() && u.id) {
+          nameToGuardianUserId.set(normalizeExcelLookupKey(u.name), String(u.id));
+        }
+      }
+
+      let createdGuardians: Array<Record<string, unknown>> = [];
+      const userRelUpdates: Record<string, string | null> = {};
+      let skippedGuardiansCount = 0;
+      let provisionalPasswordUsed: string | null = null;
+
+      if (createGuardianAccounts && rawGuardians.length > 0) {
+        const defaultInfo = await ensureDefaultPortalPassword(supabase);
+        const provisionalHash = hashProvisionalPassword(defaultInfo.password);
+        const toInsertGuardians: Array<Record<string, unknown>> = [];
+        const guardianRels: Array<string | null> = [];
+        const batchEmails = new Set<string>();
+        const batchNoEmailKeys = new Set<string>();
+
+        for (const item of rawGuardians) {
+          if (!item || typeof item !== 'object') continue;
+          const g = item as {
+            name?: unknown;
+            email?: unknown;
+            phone?: unknown;
+            nif?: unknown;
+            guardianRelationship?: unknown;
+          };
+          const rawName = typeof g.name === 'string' ? g.name.trim().slice(0, 140) : '';
+          const rawEmail = typeof g.email === 'string' ? g.email.trim().toLowerCase().slice(0, 140) : '';
+          const hasValidEmail = Boolean(rawEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail));
+          const gPhone = typeof g.phone === 'string' && g.phone.trim() ? g.phone.trim().slice(0, 40) : null;
+          const gNif = typeof g.nif === 'string' && g.nif.trim() ? g.nif.trim().slice(0, 40) : null;
+          const gRel = normalizeRelationshipInput(g.guardianRelationship);
+
+          const gName =
+            rawName ||
+            (hasValidEmail
+              ? deriveNameFromEmailAddress(rawEmail)
+              : gPhone
+              ? `Encarregado (${gPhone})`
+              : gNif
+              ? `Encarregado (NIF ${gNif})`
+              : '');
+
+          if (!gName) {
+            skippedGuardiansCount += 1;
+            continue;
+          }
+
+          if (hasValidEmail) {
+            if (emailToUserId.has(rawEmail) || batchEmails.has(rawEmail)) {
+              skippedGuardiansCount += 1;
+              continue;
+            }
+            batchEmails.add(rawEmail);
+          } else {
+            const nameKey = normalizeExcelLookupKey(gName);
+            const dedupNoEmail = `${nameKey}|${gPhone || gNif || ''}`;
+            if (nameToGuardianUserId.has(nameKey) || batchNoEmailKeys.has(dedupNoEmail)) {
+              skippedGuardiansCount += 1;
+              continue;
+            }
+            batchNoEmailKeys.add(dedupNoEmail);
+          }
+
+          const finalEmail = hasValidEmail ? rawEmail : buildPendingEmail(gName);
+          guardianRels.push(gRel);
+          toInsertGuardians.push({
+            name: gName,
+            email: finalEmail,
+            password_hash: provisionalHash,
+            role: 'pais',
+            title: gRel ? `Encarregado (${gRel})` : 'Encarregado de Educação',
+            guardian_relationship: gRel,
+            avatar_letter: gName.charAt(0).toUpperCase() || 'E',
+            nif: gNif,
+            phone: gPhone,
+            access_level: 'Encarregado',
+            department: 'Famílias & Encarregados',
+            two_factor_enabled: true,
+            status: 'Ativo',
+            last_access: hasValidEmail
+              ? 'Aguarda 1.º acesso (Palavra-passe padrão)'
+              : 'Cadastro incompleto (falta e-mail)'
+          });
+        }
+
+        if (toInsertGuardians.length > 0) {
+          provisionalPasswordUsed = defaultInfo.password;
+          const userSelectCols =
+            'id, name, email, role, title, avatar_letter, nif, phone, access_level, department, two_factor_enabled, status, last_access, created_at';
+          for (let i = 0; i < toInsertGuardians.length; i += 200) {
+            const chunk = toInsertGuardians.slice(i, i + 200);
+            let { data: insertedUsers, error: insertUsersError } = await supabase
+              .from('portal_users')
+              .insert(chunk)
+              .select(userSelectCols);
+
+            if (insertUsersError && isMissingRelationshipColumnError(insertUsersError)) {
+              const sanitized = chunk.map(({ guardian_relationship: _omitted, ...rest }) => rest);
+              const retry = await supabase
+                .from('portal_users')
+                .insert(sanitized)
+                .select(userSelectCols);
+              insertedUsers = retry.data;
+              insertUsersError = retry.error;
+            }
+
+            if (insertUsersError) throw insertUsersError;
+            (insertedUsers ?? []).forEach((u, idx) => {
+              const rel = guardianRels[i + idx] ?? null;
+              if (u.id && rel) {
+                userRelUpdates[String(u.id)] = rel;
+              }
+              createdGuardians.push({
+                ...u,
+                guardian_relationship: rel
+              });
+              if (typeof u.email === 'string' && u.id) {
+                emailToUserId.set(u.email.trim().toLowerCase(), String(u.id));
+              }
+              if (typeof u.name === 'string' && u.name.trim() && u.id) {
+                nameToGuardianUserId.set(normalizeExcelLookupKey(u.name), String(u.id));
+              }
+            });
+          }
+        }
+      }
+
+      const classroomById = new Map<string, { id: string; name: string; cycle: string; lead_teacher: string; enrolled: number }>();
+      const classroomByKey = new Map<string, { id: string; name: string; cycle: string; lead_teacher: string; enrolled: number }>();
+      for (const cls of classroomsRes.data ?? []) {
+        classroomById.set(String(cls.id), cls);
+        classroomByKey.set(normalizeExcelLookupKey(String(cls.name || '')), cls);
+      }
+
+      const existingStudentKeys = new Set<string>();
+      let nextStudentNumber = 0;
+      for (const st of existingStudentsRes.data ?? []) {
+        const num = Number(st.student_number) || 0;
+        if (num > nextStudentNumber) nextStudentNumber = num;
+        existingStudentKeys.add(
+          `${normalizeExcelLookupKey(String(st.name || ''))}|${normalizeExcelLookupKey(String(st.classroom_name || ''))}`
+        );
+      }
+
+      const toInsertStudents: Array<Record<string, unknown>> = [];
+      const studentRels: Array<string | null> = [];
+      const classroomAddedCount = new Map<string, number>();
+      let skippedStudentsCount = 0;
+
+      for (const item of rawStudents) {
+        if (!item || typeof item !== 'object') continue;
+        const st = item as {
+          name?: unknown;
+          age?: unknown;
+          classroomId?: unknown;
+          classroomName?: unknown;
+          responsibleName?: unknown;
+          guardianRelationship?: unknown;
+          guardianEmail?: unknown;
+          allergies?: unknown;
+          medications?: unknown;
+        };
+
+        const stName = typeof st.name === 'string' ? st.name.trim().slice(0, 140) : '';
+        if (!stName) {
+          skippedStudentsCount += 1;
+          continue;
+        }
+
+        const stAge =
+          typeof st.age === 'string' && st.age.trim() ? st.age.trim().slice(0, 60) : 'Não informada';
+        const rawClassId = typeof st.classroomId === 'string' && st.classroomId.trim() ? st.classroomId.trim() : '';
+        const rawClassName = typeof st.classroomName === 'string' ? st.classroomName.trim().slice(0, 100) : '';
+        const isPlaceholderClass =
+          !rawClassName || normalizeExcelLookupKey(rawClassName) === 'a definir';
+
+        const gEmail = typeof st.guardianEmail === 'string' ? st.guardianEmail.trim().toLowerCase() : '';
+        const derivedResp =
+          gEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(gEmail)
+            ? deriveNameFromEmailAddress(gEmail)
+            : '';
+        const respName = (
+          typeof st.responsibleName === 'string' && st.responsibleName.trim()
+            ? st.responsibleName.trim()
+            : derivedResp || 'A definir'
+        ).slice(0, 140);
+        const stRel = normalizeRelationshipInput(st.guardianRelationship);
+
+        const matchedCls =
+          (rawClassId ? classroomById.get(rawClassId) : undefined) ??
+          (!isPlaceholderClass ? classroomByKey.get(normalizeExcelLookupKey(rawClassName)) : undefined);
+        const resolvedClassName = matchedCls?.name || (isPlaceholderClass ? 'A definir' : rawClassName);
+
+        const dedupKey = `${normalizeExcelLookupKey(stName)}|${normalizeExcelLookupKey(resolvedClassName)}`;
+        if (existingStudentKeys.has(dedupKey)) {
+          skippedStudentsCount += 1;
+          continue;
+        }
+        existingStudentKeys.add(dedupKey);
+        nextStudentNumber += 1;
+
+        const respKey =
+          normalizeExcelLookupKey(respName) !== 'a definir' ? normalizeExcelLookupKey(respName) : '';
+        const guardianUserId = gEmail
+          ? emailToUserId.get(gEmail) ?? null
+          : respKey
+          ? nameToGuardianUserId.get(respKey) ?? null
+          : null;
+        const teacherName = matchedCls?.lead_teacher
+          ? formatEducatorNameServer(matchedCls.lead_teacher)
+          : resolvedClassName === 'A definir'
+          ? 'A definir'
+          : 'Tia Clara Marques';
+
+        studentRels.push(stRel);
+        toInsertStudents.push({
+          student_number: nextStudentNumber,
+          name: stName,
+          classroom_id: matchedCls?.id || null,
+          classroom_name: resolvedClassName,
+          cycle: matchedCls?.cycle || 'Creche & Educação Infantil',
+          age: stAge,
+          avatar_letter: stName.charAt(0).toUpperCase() || 'C',
+          status: 'Presente',
+          guardian_user_id: guardianUserId,
+          responsible_name: respName,
+          guardian_relationship: stRel,
+          teacher_name: teacherName,
+          allergies: Array.isArray(st.allergies) ? st.allergies.map(String).filter(Boolean).slice(0, 15) : [],
+          medications: Array.isArray(st.medications) ? st.medications.map(String).filter(Boolean).slice(0, 15) : []
+        });
+
+        if (matchedCls?.id) {
+          classroomAddedCount.set(matchedCls.id, (classroomAddedCount.get(matchedCls.id) ?? 0) + 1);
+        }
+      }
+
+      const createdStudents: Array<Record<string, unknown>> = [];
+      const studentRelUpdates: Record<string, string | null> = {};
+      if (toInsertStudents.length > 0) {
+        for (let i = 0; i < toInsertStudents.length; i += 200) {
+          const chunk = toInsertStudents.slice(i, i + 200);
+          let { data: insertedStudents, error: insertStudentsError } = await supabase
+            .from('students')
+            .insert(chunk)
+            .select('*');
+
+          if (insertStudentsError && isMissingRelationshipColumnError(insertStudentsError)) {
+            const sanitized = chunk.map(({ guardian_relationship: _omitted, ...rest }) => rest);
+            const retry = await supabase.from('students').insert(sanitized).select('*');
+            insertedStudents = retry.data;
+            insertStudentsError = retry.error;
+          }
+
+          if (insertStudentsError) throw insertStudentsError;
+          (insertedStudents ?? []).forEach((stRow, idx) => {
+            const rel = studentRels[i + idx] ?? null;
+            if (stRow.id && rel) {
+              studentRelUpdates[String(stRow.id)] = rel;
+            }
+            createdStudents.push({
+              ...stRow,
+              guardian_relationship: rel
+            });
+          });
+        }
+
+        for (const [clsId, delta] of classroomAddedCount.entries()) {
+          const cls = classroomById.get(clsId);
+          if (cls) {
+            await supabase
+              .from('classrooms')
+              .update({ enrolled: (cls.enrolled ?? 0) + delta })
+              .eq('id', clsId);
+          }
+        }
+      }
+
+      if (Object.keys(userRelUpdates).length > 0 || Object.keys(studentRelUpdates).length > 0) {
+        await saveRelationshipEntries(supabase, {
+          users: userRelUpdates,
+          students: studentRelUpdates
+        });
+      }
+
+      res.status(201).json({
+        createdGuardiansCount: createdGuardians.length,
+        skippedGuardiansCount,
+        createdStudentsCount: createdStudents.length,
+        skippedStudentsCount,
+        provisionalPasswordUsed,
+        guardians: createdGuardians,
+        students: createdStudents
+      });
+    } catch (error) {
+      sendDbError(res, error, 'Erro ao concluir importação em massa.');
     }
   });
 
@@ -2724,11 +3949,12 @@ export function createApiRouter(): Router {
         const level = `${member.access_level || ''} ${member.department || ''}`.toLowerCase();
         return level.includes('pedagóg') || level.includes('pedagog') || level.includes('spo');
       });
+      const relStore = await loadRelationshipStore(supabase);
 
       res.json({
         classrooms: classesRes.data ?? [],
-        students: studentsRes.data ?? [],
-        educators: pedagogicalTeam,
+        students: attachRelationshipsToStudents(studentsRes.data ?? [], relStore),
+        educators: attachRelationshipsToUsers(pedagogicalTeam, relStore),
         attendanceRecords: attendanceRes.data ?? [],
         observations: obsRes.data ?? [],
         lessonPlans: lessonsRes.data ?? [],
@@ -2768,9 +3994,11 @@ export function createApiRouter(): Router {
         if (r.error) throw r.error;
       }
 
+      const relStore = await loadRelationshipStore(supabase);
+
       res.json({
         classrooms: classesRes.data ?? [],
-        students: studentsRes.data ?? [],
+        students: attachRelationshipsToStudents(studentsRes.data ?? [], relStore),
         attendanceRecords: attendanceRes.data ?? [],
         observations: obsRes.data ?? [],
         lessonPlans: lessonsRes.data ?? [],
@@ -3073,8 +4301,10 @@ export function createApiRouter(): Router {
         if (r.error) throw r.error;
       }
 
+      const relStore = await loadRelationshipStore(supabase);
+
       res.json({
-        children: children ?? [],
+        children: attachRelationshipsToStudents(children ?? [], relStore),
         routineLogs: routineRes.data ?? [],
         observations: obsRes.data ?? [],
         financialRecords: financeRes.data ?? [],

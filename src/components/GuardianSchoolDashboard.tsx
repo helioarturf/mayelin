@@ -1223,6 +1223,11 @@ export default function GuardianSchoolDashboard({
                               {activeChild.classroom_name} · {activeChild.cycle} · Educadora{' '}
                               <strong className="text-[#00a6c0]">{formatEducatorName(activeChild.teacher_name)}</strong>
                             </p>
+                            {activeChild.guardian_relationship && (
+                              <span className="inline-block mt-1 px-2 py-0.5 rounded bg-amber-50 text-amber-900 border border-amber-200 font-bold text-[10px]">
+                                Encarregado: {activeChild.responsible_name} ({activeChild.guardian_relationship})
+                              </span>
+                            )}
                           </div>
                         </div>
 

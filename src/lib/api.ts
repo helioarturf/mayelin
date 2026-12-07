@@ -41,6 +41,20 @@ export interface DbClassroom {
   created_at: string;
 }
 
+export const GUARDIAN_RELATIONSHIP_OPTIONS = [
+  'Mãe',
+  'Pai',
+  'Avó',
+  'Avô',
+  'Tia',
+  'Tio',
+  'Irmã',
+  'Irmão',
+  'Tutor Legal',
+  'Madrinha / Padrinho',
+  'Outro'
+] as const;
+
 export interface DbStudent {
   id: string;
   student_number: number;
@@ -53,6 +67,7 @@ export interface DbStudent {
   status: 'Presente' | 'Em atividade' | 'Alimentação' | 'Soneca' | 'Entregue';
   guardian_user_id: string | null;
   responsible_name: string;
+  guardian_relationship?: string | null;
   teacher_name: string;
   allergies: string[];
   medications: string[];
@@ -71,6 +86,7 @@ export interface DbStaffMember {
   avatar_letter: string;
   nif: string | null;
   phone: string | null;
+  guardian_relationship?: string | null;
   access_level: string;
   department: string;
   two_factor_enabled: boolean;
@@ -437,6 +453,64 @@ export interface GuardianWorkspaceResponse {
   announcements: DbAnnouncement[];
 }
 
+export interface BulkImportGuardianCandidate {
+  rowNumber: number;
+  sheetName: string;
+  name: string;
+  email: string;
+  phone: string;
+  nif: string;
+  guardianRelationship?: string;
+  valid: boolean;
+  validationError: string | null;
+  incompleteFields?: string[];
+  alreadyExists: boolean;
+  existingUserId: string | null;
+  existingRole: string | null;
+}
+
+export interface BulkImportStudentCandidate {
+  rowNumber: number;
+  sheetName: string;
+  name: string;
+  age: string;
+  classroomName: string;
+  responsibleName: string;
+  guardianRelationship?: string;
+  guardianEmail: string;
+  guardianPhone: string;
+  guardianNif: string;
+  allergies: string[];
+  medications: string[];
+  valid: boolean;
+  validationError: string | null;
+  incompleteFields?: string[];
+  matchedClassroomId: string | null;
+  matchedClassroomName: string | null;
+  classroomExists: boolean;
+  alreadyExists: boolean;
+  duplicateReason: string | null;
+  guardianAccountStatus: 'existing' | 'will_create' | 'incomplete_no_email' | 'no_email';
+}
+
+export interface BulkImportParseResponse {
+  fileType: 'xlsx' | 'csv';
+  sheetsFound: string[];
+  guardians: BulkImportGuardianCandidate[];
+  students: BulkImportStudentCandidate[];
+  warnings: string[];
+}
+
+export interface BulkImportCommitResponse {
+  createdGuardiansCount: number;
+  skippedGuardiansCount: number;
+  createdStudentsCount: number;
+  skippedStudentsCount: number;
+  provisionalPasswordUsed: string | null;
+  guardians: DbStaffMember[];
+  students: DbStudent[];
+}
+
 export function normalizePortalRole(role?: UserRole | string): ServerRole {
   if (role === 'admin') return 'admin';
   if (role === 'educador' || role === 'professor') return 'educador';
@@ -597,7 +671,7 @@ export const portalApi = {
     token: string,
     payload: {
       name: string;
-      email: string;
+      email?: string;
       password?: string;
       useDefaultPassword?: boolean;
       requirePasswordChange?: boolean;
@@ -609,11 +683,12 @@ export const portalApi = {
         | 'Direcção Geral'
         | 'Direcção Pedagógica'
         | string;
+      guardianRelationship?: string;
       nif?: string;
       phone?: string;
     }
-  ): Promise<{ staff: DbStaffMember; isProvisional?: boolean; temporaryPassword?: string }> {
-    return apiRequest<{ staff: DbStaffMember; isProvisional?: boolean; temporaryPassword?: string }>(
+  ): Promise<{ staff: DbStaffMember; isProvisional?: boolean; missingEmail?: boolean; temporaryPassword?: string }> {
+    return apiRequest<{ staff: DbStaffMember; isProvisional?: boolean; missingEmail?: boolean; temporaryPassword?: string }>(
       '/api/admin/staff',
       { method: 'POST', body: JSON.stringify(payload) },
       token
@@ -625,7 +700,7 @@ export const portalApi = {
     id: string,
     payload: {
       name: string;
-      email: string;
+      email?: string;
       accessRole:
         | 'Educadora (Tia)'
         | 'Pais'
@@ -634,6 +709,7 @@ export const portalApi = {
         | 'Direcção Geral'
         | 'Direcção Pedagógica'
         | string;
+      guardianRelationship?: string;
       nif?: string;
       phone?: string;
       password?: string;
@@ -664,9 +740,10 @@ export const portalApi = {
     token: string,
     payload: {
       name: string;
-      classroomName: string;
-      age: string;
-      responsibleName: string;
+      classroomName?: string;
+      age?: string;
+      responsibleName?: string;
+      guardianRelationship?: string;
       guardianEmail?: string;
       allergies?: string[];
       medications?: string[];
@@ -674,6 +751,121 @@ export const portalApi = {
   ): Promise<{ student: DbStudent }> {
     return apiRequest<{ student: DbStudent }>(
       '/api/admin/students',
+      { method: 'POST', body: JSON.stringify(payload) },
+      token
+    );
+  },
+
+  updateStudent(
+    token: string,
+    id: string,
+    payload: {
+      name: string;
+      classroomName?: string;
+      age?: string;
+      responsibleName?: string;
+      guardianRelationship?: string;
+      guardianEmail?: string;
+      allergies?: string[];
+      medications?: string[];
+    }
+  ): Promise<{ student: DbStudent }> {
+    return apiRequest<{ student: DbStudent }>(
+      `/api/admin/students/${encodeURIComponent(id)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) },
+      token
+    );
+  },
+
+  createBatchStudents(
+    token: string,
+    payload: {
+      classroomId?: string;
+      classroomName?: string;
+      students: Array<{
+        name: string;
+        age?: string;
+        responsibleName?: string;
+        guardianRelationship?: string;
+        guardianEmail?: string;
+        allergies?: string[];
+        medications?: string[];
+      }>;
+    }
+  ): Promise<{
+    createdCount: number;
+    skippedCount: number;
+    classroomName: string;
+    students: DbStudent[];
+  }> {
+    return apiRequest<{
+      createdCount: number;
+      skippedCount: number;
+      classroomName: string;
+      students: DbStudent[];
+    }>('/api/admin/students/batch', { method: 'POST', body: JSON.stringify(payload) }, token);
+  },
+
+  async downloadBulkImportTemplate(token: string): Promise<void> {
+    const res = await fetch('/api/admin/bulk-import/template', {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    if (!res.ok) {
+      const isJson = res.headers.get('content-type')?.includes('application/json');
+      const errData = isJson ? await res.json().catch(() => null) : null;
+      throw new Error(
+        (errData && typeof errData.error === 'string' && errData.error) ||
+          `Não foi possível descarregar o modelo Excel (${res.status}).`
+      );
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'modelo-cadastro-alunos-encarregados-mayelin.xlsx';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  },
+
+  parseBulkImportExcel(
+    token: string,
+    payload: { filename: string; contentBase64: string }
+  ): Promise<BulkImportParseResponse> {
+    return apiRequest<BulkImportParseResponse>(
+      '/api/admin/bulk-import/parse',
+      { method: 'POST', body: JSON.stringify(payload) },
+      token
+    );
+  },
+
+  commitBulkImportExcel(
+    token: string,
+    payload: {
+      guardians: Array<{
+        name: string;
+        email?: string;
+        phone?: string;
+        nif?: string;
+        guardianRelationship?: string;
+      }>;
+      students: Array<{
+        name: string;
+        age?: string;
+        classroomId?: string | null;
+        classroomName?: string;
+        responsibleName?: string;
+        guardianRelationship?: string;
+        guardianEmail?: string;
+        allergies?: string[];
+        medications?: string[];
+      }>;
+      createGuardianAccounts: boolean;
+    }
+  ): Promise<BulkImportCommitResponse> {
+    return apiRequest<BulkImportCommitResponse>(
+      '/api/admin/bulk-import/commit',
       { method: 'POST', body: JSON.stringify(payload) },
       token
     );

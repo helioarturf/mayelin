@@ -12,7 +12,7 @@ app.use((req, _res, next) => {
   next();
 });
 
-app.use(express.json({ limit: '6mb' }));
+app.use(express.json({ limit: '8mb' }));
 
 const apiRouter = createApiRouter();
 app.use('/api', apiRouter);

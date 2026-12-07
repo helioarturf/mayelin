@@ -43,14 +43,55 @@ export default defineConfig(() => {
         apply: 'serve',
         configureServer(server) {
           server.middlewares.use((req, res, next) => {
-            if (req.url === '/manifest.webmanifest') {
+            const urlPath = (req.url || '').split('?')[0];
+            if (urlPath === '/manifest.webmanifest') {
               res.statusCode = 200;
               res.setHeader('Content-Type', 'application/manifest+json');
               res.end(JSON.stringify(pwaManifest, null, 2));
               return;
             }
+            if (urlPath === '/@vite-plugin-pwa/pwa-entry-point-loaded') {
+              res.statusCode = 200;
+              res.setHeader('Content-Type', 'application/javascript');
+              res.setHeader('Cache-Control', 'no-store');
+              res.end('export default function registerDevSW() {}\n');
+              return;
+            }
+            if (urlPath === '/dev-sw.js') {
+              res.statusCode = 200;
+              res.setHeader('Content-Type', 'application/javascript');
+              res.setHeader('Cache-Control', 'no-store');
+              res.end(
+                "self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',(e)=>{e.waitUntil(caches.keys().then((ks)=>Promise.all(ks.map((k)=>caches.delete(k)))).then(()=>self.registration.unregister()));});\n"
+              );
+              return;
+            }
             next();
           });
+        }
+      },
+      {
+        name: 'disable-hmr-websocket-transport',
+        apply: 'serve',
+        transform(code, id) {
+          const enableHmr = process.env.ENABLE_HMR === 'true' && process.env.DISABLE_HMR !== 'true';
+          if (enableHmr) return null;
+          if (id.endsWith('/vite/dist/client/client.mjs') || id.endsWith('\\vite\\dist\\client\\client.mjs')) {
+            return code
+              .replace(
+                'transport.connect(createHMRHandler(handleMessage));',
+                '/* HMR WebSocket disabled in preview environment */'
+              )
+              .replace(
+                'wsTransport.send(data);',
+                '/* noop when HMR WebSocket disabled */'
+              )
+              .replace(
+                'throw new Error("send was called before connect");',
+                'return;'
+              );
+          }
+          return null;
         }
       },
       VitePWA({
@@ -114,8 +155,8 @@ export default defineConfig(() => {
       },
     },
     server: {
-      hmr: process.env.DISABLE_HMR !== 'true',
-      watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      hmr: process.env.ENABLE_HMR === 'true' && process.env.DISABLE_HMR !== 'true',
+      watch: process.env.ENABLE_HMR === 'true' && process.env.DISABLE_HMR !== 'true' ? {} : null,
     },
   };
 });

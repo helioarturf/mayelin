@@ -21,6 +21,7 @@ create table if not exists public.portal_users (
   two_factor_enabled boolean not null default true,
   status text not null default 'Ativo' check (status in ('Ativo', 'Revogado')),
   last_access text not null default 'Nunca acedeu',
+  guardian_relationship text,
   created_at timestamptz not null default now()
 );
 
@@ -52,6 +53,7 @@ create table if not exists public.students (
   status text not null default 'Presente' check (status in ('Presente', 'Em atividade', 'Alimentação', 'Soneca', 'Entregue')),
   guardian_user_id uuid references public.portal_users(id) on delete set null,
   responsible_name text not null,
+  guardian_relationship text,
   teacher_name text not null,
   allergies text[] not null default '{}',
   medications text[] not null default '{}',
@@ -402,4 +404,9 @@ create table if not exists public.portal_config (
 
 alter table public.portal_config enable row level security;
 
+-- ============================================================================
+-- Migração incremental para tipo de relação do encarregado
+-- ============================================================================
+alter table public.students add column if not exists guardian_relationship text;
+alter table public.portal_users add column if not exists guardian_relationship text;
 

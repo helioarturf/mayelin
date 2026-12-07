@@ -14,6 +14,7 @@ import {
   GraduationCap,
   Heart,
   Paperclip,
+  Pencil,
   Plus,
   RefreshCw,
   Search,
@@ -35,9 +36,11 @@ import {
   DbPedagogicalIncident,
   DbStaffMember,
   DbStudent,
+  GUARDIAN_RELATIONSHIP_OPTIONS,
   portalApi
 } from '../lib/api';
 import { formatEducatorName } from '../utils/formatters';
+import BatchEnrollByClassModal from './BatchEnrollByClassModal';
 
 interface PedagogicalDashboardProps {
   authToken: string;
@@ -92,6 +95,8 @@ export default function PedagogicalDashboard({
   // Modals
   const [addClassModalOpen, setAddClassModalOpen] = useState(false);
   const [addStudentModalOpen, setAddStudentModalOpen] = useState(false);
+  const [batchStudentModalOpen, setBatchStudentModalOpen] = useState(false);
+  const [batchStudentInitialClassId, setBatchStudentInitialClassId] = useState<string>('');
   const [newLessonModalOpen, setNewLessonModalOpen] = useState(false);
   const [newIncidentModalOpen, setNewIncidentModalOpen] = useState(false);
   const [commsModalOpen, setCommsModalOpen] = useState(false);
@@ -108,8 +113,19 @@ export default function PedagogicalDashboard({
   const [studentClassroom, setStudentClassroom] = useState('');
   const [studentAge, setStudentAge] = useState('');
   const [studentResponsible, setStudentResponsible] = useState('');
+  const [studentGuardianRelationship, setStudentGuardianRelationship] = useState('');
   const [studentGuardianEmail, setStudentGuardianEmail] = useState('');
   const [studentAllergies, setStudentAllergies] = useState('');
+
+  // Edit Student Form
+  const [editStudentTarget, setEditStudentTarget] = useState<DbStudent | null>(null);
+  const [editStudentName, setEditStudentName] = useState('');
+  const [editStudentClassroom, setEditStudentClassroom] = useState('');
+  const [editStudentAge, setEditStudentAge] = useState('');
+  const [editStudentResponsible, setEditStudentResponsible] = useState('');
+  const [editStudentGuardianRelationship, setEditStudentGuardianRelationship] = useState('');
+  const [editStudentGuardianEmail, setEditStudentGuardianEmail] = useState('');
+  const [editStudentAllergies, setEditStudentAllergies] = useState('');
 
   // Lesson Plan Form
   const [lessonClassroom, setLessonClassroom] = useState('');
@@ -213,6 +229,7 @@ export default function PedagogicalDashboard({
         s.name.toLowerCase().includes(q) ||
         s.classroom_name.toLowerCase().includes(q) ||
         s.responsible_name.toLowerCase().includes(q) ||
+        (s.guardian_relationship || '').toLowerCase().includes(q) ||
         s.teacher_name.toLowerCase().includes(q)
       );
     });
@@ -295,16 +312,17 @@ export default function PedagogicalDashboard({
 
   const handleCreateStudent = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!studentName.trim() || !studentClassroom.trim() || !studentAge.trim() || !studentResponsible.trim()) {
+    if (!studentName.trim()) {
       return;
     }
     setSubmitting(true);
     try {
       const { student } = await portalApi.createStudent(authToken, {
         name: studentName.trim(),
-        classroomName: studentClassroom.trim(),
-        age: studentAge.trim(),
-        responsibleName: studentResponsible.trim(),
+        classroomName: studentClassroom.trim() || undefined,
+        age: studentAge.trim() || undefined,
+        responsibleName: studentResponsible.trim() || undefined,
+        guardianRelationship: studentGuardianRelationship.trim() || undefined,
         guardianEmail: studentGuardianEmail.trim() || undefined,
         allergies: studentAllergies
           .split(',')
@@ -318,12 +336,51 @@ export default function PedagogicalDashboard({
       setStudentName('');
       setStudentAge('');
       setStudentResponsible('');
+      setStudentGuardianRelationship('');
       setStudentGuardianEmail('');
       setStudentAllergies('');
       setAddStudentModalOpen(false);
       showToast(`Criança "${student.name}" matriculada na turma ${student.classroom_name}.`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Erro ao matricular criança.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleOpenEditStudent = (st: DbStudent) => {
+    setEditStudentTarget(st);
+    setEditStudentName(st.name);
+    setEditStudentClassroom(st.classroom_name === 'A definir' ? '' : st.classroom_name);
+    setEditStudentAge(st.age === 'Não informada' ? '' : st.age);
+    setEditStudentResponsible(st.responsible_name === 'A definir' ? '' : st.responsible_name);
+    setEditStudentGuardianRelationship(st.guardian_relationship || '');
+    setEditStudentGuardianEmail('');
+    setEditStudentAllergies((st.allergies || []).join(', '));
+  };
+
+  const handleUpdateStudent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editStudentTarget || !editStudentName.trim()) return;
+    setSubmitting(true);
+    try {
+      const { student: updated } = await portalApi.updateStudent(authToken, editStudentTarget.id, {
+        name: editStudentName.trim(),
+        classroomName: editStudentClassroom.trim() || 'A definir',
+        age: editStudentAge.trim() || 'Não informada',
+        responsibleName: editStudentResponsible.trim() || 'A definir',
+        guardianRelationship: editStudentGuardianRelationship.trim() || undefined,
+        guardianEmail: editStudentGuardianEmail.trim() || undefined,
+        allergies: editStudentAllergies
+          .split(',')
+          .map((a) => a.trim())
+          .filter(Boolean)
+      });
+      await loadOverview();
+      setEditStudentTarget(null);
+      showToast(`Registo de "${updated.name}" atualizado com sucesso.`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Erro ao atualizar criança.');
     } finally {
       setSubmitting(false);
     }
@@ -716,6 +773,17 @@ export default function PedagogicalDashboard({
                     </button>
                     <button
                       type="button"
+                      onClick={() => {
+                        setBatchStudentInitialClassId('');
+                        setBatchStudentModalOpen(true);
+                      }}
+                      className="px-3.5 py-2 rounded-xl bg-[#ed145b] hover:bg-pink-600 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Users className="w-3.5 h-3.5" />
+                      <span>Matricular por Turma</span>
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => setAddStudentModalOpen(true)}
                       className="px-3.5 py-2 rounded-xl bg-[#fd9924] hover:bg-amber-600 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
                     >
@@ -881,6 +949,17 @@ export default function PedagogicalDashboard({
                     </button>
                     <button
                       type="button"
+                      onClick={() => {
+                        setBatchStudentInitialClassId('');
+                        setBatchStudentModalOpen(true);
+                      }}
+                      className="px-3.5 py-2 rounded-xl bg-[#ed145b] hover:bg-pink-600 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Users className="w-4 h-4" />
+                      <span>Matricular em Massa por Turma</span>
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => setAddStudentModalOpen(true)}
                       className="px-3.5 py-2 rounded-xl bg-[#fd9924] hover:bg-amber-600 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
                     >
@@ -892,28 +971,41 @@ export default function PedagogicalDashboard({
 
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                   {filteredClasses.map((cls) => (
-                    <div key={cls.id} className="bg-white rounded-2xl p-5 border border-[#eee0d6] shadow-xs space-y-3">
-                      <div className="flex items-start justify-between gap-2">
-                        <div>
-                          <span className="text-[10px] font-bold uppercase tracking-wider text-[#00a6c0]">
-                            {cls.cycle}
+                    <div key={cls.id} className="bg-white rounded-2xl p-5 border border-[#eee0d6] shadow-xs space-y-3 flex flex-col justify-between">
+                      <div className="space-y-3">
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <span className="text-[10px] font-bold uppercase tracking-wider text-[#00a6c0]">
+                              {cls.cycle}
+                            </span>
+                            <h4 className="font-bold text-base font-['Quicksand'] text-[#211a14]">
+                              {cls.name}
+                            </h4>
+                          </div>
+                          <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-sky-50 text-[#00a6c0] border border-sky-200 tabular-nums">
+                            {cls.enrolled}/{cls.capacity}
                           </span>
-                          <h4 className="font-bold text-base font-['Quicksand'] text-[#211a14]">
-                            {cls.name}
-                          </h4>
                         </div>
-                        <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-sky-50 text-[#00a6c0] border border-sky-200 tabular-nums">
-                          {cls.enrolled}/{cls.capacity}
-                        </span>
+                        <div className="text-xs text-[#5c3f42] space-y-1">
+                          <p>
+                            <strong>Educadora Titular:</strong> {formatEducatorName(cls.lead_teacher)}
+                          </p>
+                          <p>
+                            <strong>Sala:</strong> {cls.room} · <strong>Rácio:</strong> {cls.ratio}
+                          </p>
+                        </div>
                       </div>
-                      <div className="text-xs text-[#5c3f42] space-y-1">
-                        <p>
-                          <strong>Educadora Titular:</strong> {formatEducatorName(cls.lead_teacher)}
-                        </p>
-                        <p>
-                          <strong>Sala:</strong> {cls.room} · <strong>Rácio:</strong> {cls.ratio}
-                        </p>
-                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setBatchStudentInitialClassId(cls.id);
+                          setBatchStudentModalOpen(true);
+                        }}
+                        className="w-full py-2 px-3 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                      >
+                        <Users className="w-3.5 h-3.5 text-[#fd9924]" />
+                        <span>Matricular Alunos nesta Turma</span>
+                      </button>
                     </div>
                   ))}
                 </div>
@@ -931,8 +1023,9 @@ export default function PedagogicalDashboard({
                           <th className="p-3.5">Nº / Criança</th>
                           <th className="p-3.5">Turma & Idade</th>
                           <th className="p-3.5">Educadora Titular</th>
-                          <th className="p-3.5">Encarregado</th>
+                          <th className="p-3.5">Encarregado & Relação</th>
                           <th className="p-3.5">Cuidados & Alergias</th>
+                          <th className="p-3.5 text-right">Ações</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[#eee0d6]">
@@ -946,7 +1039,16 @@ export default function PedagogicalDashboard({
                               <span className="text-[11px]">{st.age}</span>
                             </td>
                             <td className="p-3.5 text-[#5c3f42]">{formatEducatorName(st.teacher_name)}</td>
-                            <td className="p-3.5 text-[#5c3f42]">{st.responsible_name}</td>
+                            <td className="p-3.5">
+                              <span className="font-semibold text-[#5c3f42] block">{st.responsible_name}</span>
+                              {st.guardian_relationship ? (
+                                <span className="inline-block mt-0.5 px-2 py-0.5 rounded bg-amber-50 text-amber-900 border border-amber-200 font-bold text-[10px]">
+                                  {st.guardian_relationship}
+                                </span>
+                              ) : (
+                                <span className="text-[10px] text-[#8c6b6d]">Relação a definir</span>
+                              )}
+                            </td>
                             <td className="p-3.5">
                               {st.allergies && st.allergies.length > 0 ? (
                                 <span className="px-2 py-0.5 rounded bg-rose-50 text-rose-800 border border-rose-200 font-bold text-[10px]">
@@ -956,11 +1058,21 @@ export default function PedagogicalDashboard({
                                 <span className="text-emerald-700 font-semibold text-[11px]">Sem alergias registadas</span>
                               )}
                             </td>
+                            <td className="p-3.5 text-right">
+                              <button
+                                type="button"
+                                onClick={() => handleOpenEditStudent(st)}
+                                className="px-2.5 py-1 rounded-lg bg-sky-50 hover:bg-sky-100 text-[#00a6c0] font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Pencil className="w-3 h-3" />
+                                <span>Editar</span>
+                              </button>
+                            </td>
                           </tr>
                         ))}
                         {filteredStudents.length === 0 && (
                           <tr>
-                            <td colSpan={5} className="p-6 text-center text-[#5c3f42]">
+                            <td colSpan={6} className="p-6 text-center text-[#5c3f42]">
                               Nenhuma criança encontrada para o filtro atual.
                             </td>
                           </tr>
@@ -1382,38 +1494,55 @@ export default function PedagogicalDashboard({
               </div>
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className="font-bold text-[#5c3f42] block mb-1">Turma *</label>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Turma (Opcional)</label>
                   <select
                     value={studentClassroom}
                     onChange={(e) => setStudentClassroom(e.target.value)}
                     className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-white"
                   >
+                    <option value="">A definir</option>
                     {classrooms.map((c) => (
                       <option key={c.id} value={c.name}>{c.name}</option>
                     ))}
                   </select>
                 </div>
                 <div>
-                  <label className="font-bold text-[#5c3f42] block mb-1">Idade *</label>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Idade (Opcional)</label>
                   <input
                     type="text"
-                    required
                     value={studentAge}
                     onChange={(e) => setStudentAge(e.target.value)}
-                    placeholder="Ex: 3 anos"
+                    placeholder="Ex: 3 anos (ou vazio)"
                     className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
                   />
                 </div>
               </div>
-              <div>
-                <label className="font-bold text-[#5c3f42] block mb-1">Nome do Encarregado *</label>
-                <input
-                  type="text"
-                  required
-                  value={studentResponsible}
-                  onChange={(e) => setStudentResponsible(e.target.value)}
-                  className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Nome do Encarregado (Opcional)</label>
+                  <input
+                    type="text"
+                    value={studentResponsible}
+                    onChange={(e) => setStudentResponsible(e.target.value)}
+                    placeholder="Opcional (padrão: A definir)"
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
+                  />
+                </div>
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Tipo de Relação (Opcional)</label>
+                  <select
+                    value={studentGuardianRelationship}
+                    onChange={(e) => setStudentGuardianRelationship(e.target.value)}
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-white"
+                  >
+                    <option value="">A definir</option>
+                    {GUARDIAN_RELATIONSHIP_OPTIONS.map((rel) => (
+                      <option key={rel} value={rel}>
+                        {rel}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
               <div>
                 <label className="font-bold text-[#5c3f42] block mb-1">E-mail do Encarregado (Opcional)</label>
@@ -1440,6 +1569,129 @@ export default function PedagogicalDashboard({
                 </button>
                 <button type="submit" disabled={submitting} className="px-4 py-2 bg-[#fd9924] text-white rounded-xl font-bold cursor-pointer">
                   {submitting ? 'A matricular...' : 'Confirmar Matrícula'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: EDITAR CRIANÇA & RELAÇÃO */}
+      {editStudentTarget && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-60 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl border border-[#eee0d6]">
+            <div className="flex items-center justify-between pb-3 border-b border-[#eee0d6]">
+              <h3 className="font-bold text-sm text-[#211a14] font-['Quicksand']">
+                Editar Criança & Relação do Encarregado
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditStudentTarget(null)}
+                className="p-1 text-[#8c6b6d] cursor-pointer"
+                aria-label="Fechar modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleUpdateStudent} className="space-y-3 text-xs">
+              <div>
+                <label className="font-bold text-[#5c3f42] block mb-1">Nome da Criança *</label>
+                <input
+                  type="text"
+                  required
+                  value={editStudentName}
+                  onChange={(e) => setEditStudentName(e.target.value)}
+                  className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Turma</label>
+                  <select
+                    value={editStudentClassroom}
+                    onChange={(e) => setEditStudentClassroom(e.target.value)}
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-white"
+                  >
+                    <option value="">A definir</option>
+                    {classrooms.map((c) => (
+                      <option key={c.id} value={c.name}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Idade</label>
+                  <input
+                    type="text"
+                    value={editStudentAge}
+                    onChange={(e) => setEditStudentAge(e.target.value)}
+                    placeholder="Opcional"
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Nome do Encarregado</label>
+                  <input
+                    type="text"
+                    value={editStudentResponsible}
+                    onChange={(e) => setEditStudentResponsible(e.target.value)}
+                    placeholder="A definir"
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
+                  />
+                </div>
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Tipo de Relação</label>
+                  <select
+                    value={editStudentGuardianRelationship}
+                    onChange={(e) => setEditStudentGuardianRelationship(e.target.value)}
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-white"
+                  >
+                    <option value="">A definir</option>
+                    {GUARDIAN_RELATIONSHIP_OPTIONS.map((rel) => (
+                      <option key={rel} value={rel}>
+                        {rel}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="font-bold text-[#5c3f42] block mb-1">E-mail do Encarregado (Opcional)</label>
+                <input
+                  type="email"
+                  value={editStudentGuardianEmail}
+                  onChange={(e) => setEditStudentGuardianEmail(e.target.value)}
+                  placeholder="pais@exemplo.com"
+                  className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
+                />
+              </div>
+              <div>
+                <label className="font-bold text-[#5c3f42] block mb-1">Alergias (separadas por vírgula)</label>
+                <input
+                  type="text"
+                  value={editStudentAllergies}
+                  onChange={(e) => setEditStudentAllergies(e.target.value)}
+                  placeholder="Ex: Lactose"
+                  className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setEditStudentTarget(null)}
+                  className="px-4 py-2 bg-[#faebe1] text-[#5c3f42] rounded-xl font-bold cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="px-4 py-2 bg-[#00a6c0] text-white rounded-xl font-bold hover:bg-sky-700 cursor-pointer disabled:opacity-60"
+                >
+                  {submitting ? 'A guardar...' : 'Guardar Alterações'}
                 </button>
               </div>
             </form>
@@ -1752,6 +2004,31 @@ export default function PedagogicalDashboard({
           </div>
         </div>
       )}
+
+      <BatchEnrollByClassModal
+        open={batchStudentModalOpen}
+        onClose={() => setBatchStudentModalOpen(false)}
+        authToken={authToken}
+        classrooms={classrooms}
+        initialClassroomId={batchStudentInitialClassId}
+        onEnrolled={(result) => {
+          setStudents((prev) => [...prev, ...result.students]);
+          if (result.classroomName && result.classroomName !== 'A definir') {
+            setClassrooms((prev) =>
+              prev.map((c) =>
+                c.name === result.classroomName
+                  ? { ...c, enrolled: (c.enrolled || 0) + result.createdCount }
+                  : c
+              )
+            );
+          }
+          showToast(
+            `${result.createdCount} criança(s) matriculada(s) em massa na turma "${result.classroomName}"${
+              result.skippedCount > 0 ? ` (${result.skippedCount} ignorada(s) por duplicado)` : ''
+            }.`
+          );
+        }}
+      />
     </div>
   );
 }

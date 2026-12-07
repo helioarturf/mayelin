@@ -58,6 +58,7 @@ import {
 import {
   AnnouncementAttachmentPayload,
   AuthUser,
+  BulkImportParseResponse,
   DbAnnouncement,
   DbClassroom,
   DbFinancialExpense,
@@ -71,8 +72,10 @@ import {
   FactPlusStatusResponse,
   FactPlusValidationResponse,
   FactPlusVerifyReferenceResponse,
+  GUARDIAN_RELATIONSHIP_OPTIONS,
   portalApi
 } from '../lib/api';
+import BatchEnrollByClassModal from './BatchEnrollByClassModal';
 
 interface AdminSchoolDashboardProps {
   authToken: string;
@@ -154,6 +157,8 @@ export default function AdminSchoolDashboard({
   const [saftScope, setSaftScope] = useState<'todas' | 'liquidadas' | 'factplus'>('todas');
   const [addClassModalOpen, setAddClassModalOpen] = useState(false);
   const [addStudentModalOpen, setAddStudentModalOpen] = useState(false);
+  const [batchStudentModalOpen, setBatchStudentModalOpen] = useState(false);
+  const [batchStudentInitialClassId, setBatchStudentInitialClassId] = useState<string>('');
   const [addStaffModalOpen, setAddStaffModalOpen] = useState(false);
   const [addInvoiceModalOpen, setAddInvoiceModalOpen] = useState(false);
   const [batchInvoiceModalOpen, setBatchInvoiceModalOpen] = useState(false);
@@ -231,8 +236,36 @@ export default function AdminSchoolDashboard({
   const [studentClassroom, setStudentClassroom] = useState('');
   const [studentAge, setStudentAge] = useState('');
   const [studentResponsible, setStudentResponsible] = useState('');
+  const [studentGuardianRelationship, setStudentGuardianRelationship] = useState('');
   const [studentGuardianEmail, setStudentGuardianEmail] = useState('');
   const [studentAllergies, setStudentAllergies] = useState('');
+
+  // Form: Edit Student
+  const [editStudentTarget, setEditStudentTarget] = useState<DbStudent | null>(null);
+  const [editStudentName, setEditStudentName] = useState('');
+  const [editStudentClassroom, setEditStudentClassroom] = useState('');
+  const [editStudentAge, setEditStudentAge] = useState('');
+  const [editStudentResponsible, setEditStudentResponsible] = useState('');
+  const [editStudentGuardianRelationship, setEditStudentGuardianRelationship] = useState('');
+  const [editStudentGuardianEmail, setEditStudentGuardianEmail] = useState('');
+  const [editStudentAllergies, setEditStudentAllergies] = useState('');
+
+  // Excel Bulk Import (Students & Guardians)
+  const [excelImportModalOpen, setExcelImportModalOpen] = useState(false);
+  const [excelFileName, setExcelFileName] = useState<string | null>(null);
+  const [excelParsing, setExcelParsing] = useState(false);
+  const [excelCommitting, setExcelCommitting] = useState(false);
+  const [excelDownloadingTemplate, setExcelDownloadingTemplate] = useState(false);
+  const [excelError, setExcelError] = useState<string | null>(null);
+  const [excelParsedData, setExcelParsedData] = useState<BulkImportParseResponse | null>(null);
+  const [excelSelectedStudentKeys, setExcelSelectedStudentKeys] = useState<Set<string>>(new Set());
+  const [excelSelectedGuardianKeys, setExcelSelectedGuardianKeys] = useState<Set<string>>(new Set());
+  const [excelClassroomOverrides, setExcelClassroomOverrides] = useState<Record<string, string>>({});
+  const [excelStudentRelOverrides, setExcelStudentRelOverrides] = useState<Record<string, string>>({});
+  const [excelGuardianRelOverrides, setExcelGuardianRelOverrides] = useState<Record<string, string>>({});
+  const [excelBulkTargetClassId, setExcelBulkTargetClassId] = useState<string>('');
+  const [excelCreateGuardianAccounts, setExcelCreateGuardianAccounts] = useState(true);
+  const [excelPreviewTab, setExcelPreviewTab] = useState<'students' | 'guardians'>('students');
 
   // Form: New Staff / Guardian Account
   const [newStaffName, setNewStaffName] = useState('');
@@ -241,6 +274,7 @@ export default function AdminSchoolDashboard({
   const [newStaffUseDefaultPassword, setNewStaffUseDefaultPassword] = useState(true);
   const [newStaffRequireChange, setNewStaffRequireChange] = useState(true);
   const [newStaffNif, setNewStaffNif] = useState('');
+  const [newStaffGuardianRelationship, setNewStaffGuardianRelationship] = useState('');
   const [newStaffRole, setNewStaffRole] = useState<
     'Educadora (Tia)' | 'Pais' | 'Direcção Pedagógica' | 'Direcção Geral' | 'Portaria' | 'SPO'
   >('Educadora (Tia)');
@@ -256,6 +290,7 @@ export default function AdminSchoolDashboard({
   const [editStaffEmail, setEditStaffEmail] = useState('');
   const [editStaffPhone, setEditStaffPhone] = useState('');
   const [editStaffNif, setEditStaffNif] = useState('');
+  const [editStaffGuardianRelationship, setEditStaffGuardianRelationship] = useState('');
   const [editStaffPassword, setEditStaffPassword] = useState('');
   const [editStaffResetDefault, setEditStaffResetDefault] = useState(false);
   const [editStaffRole, setEditStaffRole] = useState<
@@ -419,7 +454,8 @@ export default function AdminSchoolDashboard({
       (s) =>
         s.name.toLowerCase().includes(q) ||
         s.classroom_name.toLowerCase().includes(q) ||
-        s.responsible_name.toLowerCase().includes(q)
+        s.responsible_name.toLowerCase().includes(q) ||
+        (s.guardian_relationship || '').toLowerCase().includes(q)
     );
   }, [studentsList, searchQuery]);
 
@@ -685,16 +721,17 @@ export default function AdminSchoolDashboard({
 
   const handleCreateStudent = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!studentName.trim() || !studentClassroom.trim() || !studentAge.trim() || !studentResponsible.trim()) {
+    if (!studentName.trim()) {
       return;
     }
     setSubmitting(true);
     try {
       const { student } = await portalApi.createStudent(authToken, {
         name: studentName.trim(),
-        classroomName: studentClassroom.trim(),
-        age: studentAge.trim(),
-        responsibleName: studentResponsible.trim(),
+        classroomName: studentClassroom.trim() || undefined,
+        age: studentAge.trim() || undefined,
+        responsibleName: studentResponsible.trim() || undefined,
+        guardianRelationship: studentGuardianRelationship.trim() || undefined,
         guardianEmail: studentGuardianEmail.trim() || undefined,
         allergies: studentAllergies
           .split(',')
@@ -708,14 +745,240 @@ export default function AdminSchoolDashboard({
       setStudentName('');
       setStudentAge('');
       setStudentResponsible('');
+      setStudentGuardianRelationship('');
       setStudentGuardianEmail('');
       setStudentAllergies('');
       setAddStudentModalOpen(false);
-      showToast(`Criança "${student.name}" matriculada na turma ${student.classroom_name}!`);
+      showToast(
+        student.classroom_name === 'A definir'
+          ? `Criança "${student.name}" cadastrada (dados incompletos: turma a definir).`
+          : `Criança "${student.name}" matriculada na turma ${student.classroom_name}!`
+      );
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Erro ao matricular criança.');
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleOpenEditStudent = (st: DbStudent) => {
+    const linkedUser = st.guardian_user_id
+      ? staffList.find((u) => u.id === st.guardian_user_id)
+      : undefined;
+    setEditStudentTarget(st);
+    setEditStudentName(st.name);
+    setEditStudentClassroom(st.classroom_name === 'A definir' ? '' : st.classroom_name);
+    setEditStudentAge(st.age === 'Não informada' ? '' : st.age);
+    setEditStudentResponsible(st.responsible_name === 'A definir' ? '' : st.responsible_name);
+    setEditStudentGuardianRelationship(st.guardian_relationship || linkedUser?.guardian_relationship || '');
+    setEditStudentGuardianEmail(
+      linkedUser && !linkedUser.email.endsWith('@pendente.local') ? linkedUser.email : ''
+    );
+    setEditStudentAllergies((st.allergies || []).join(', '));
+  };
+
+  const handleUpdateStudent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editStudentTarget || !editStudentName.trim()) return;
+    setSubmitting(true);
+    try {
+      const { student: updated } = await portalApi.updateStudent(authToken, editStudentTarget.id, {
+        name: editStudentName.trim(),
+        classroomName: editStudentClassroom.trim() || 'A definir',
+        age: editStudentAge.trim() || 'Não informada',
+        responsibleName: editStudentResponsible.trim() || 'A definir',
+        guardianRelationship: editStudentGuardianRelationship.trim() || undefined,
+        guardianEmail: editStudentGuardianEmail.trim() || undefined,
+        allergies: editStudentAllergies
+          .split(',')
+          .map((a) => a.trim())
+          .filter(Boolean)
+      });
+      await loadOverview();
+      setEditStudentTarget(null);
+      showToast(`Registo de "${updated.name}" atualizado com sucesso.`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Erro ao atualizar dados da criança.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const getExcelRowKey = (sheetName: string, rowNumber: number) => `${sheetName}::${rowNumber}`;
+
+  const openExcelImportModal = () => {
+    setExcelError(null);
+    setExcelImportModalOpen(true);
+  };
+
+  const handleDownloadExcelTemplate = async () => {
+    setExcelDownloadingTemplate(true);
+    setExcelError(null);
+    try {
+      await portalApi.downloadBulkImportTemplate(authToken);
+      showToast('Modelo Excel descarregado com sucesso.');
+    } catch (err) {
+      setExcelError(err instanceof Error ? err.message : 'Erro ao descarregar modelo Excel.');
+    } finally {
+      setExcelDownloadingTemplate(false);
+    }
+  };
+
+  const handleExcelFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    if (file.size > 4 * 1024 * 1024) {
+      setExcelError('O ficheiro excede o limite máximo permitido de 4 MB.');
+      return;
+    }
+
+    setExcelParsing(true);
+    setExcelError(null);
+    setExcelFileName(file.name);
+
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (typeof reader.result === 'string') resolve(reader.result);
+          else reject(new Error('Não foi possível ler o ficheiro selecionado.'));
+        };
+        reader.onerror = () => reject(new Error('Falha ao ler o ficheiro selecionado.'));
+        reader.readAsDataURL(file);
+      });
+
+      const parsed = await portalApi.parseBulkImportExcel(authToken, {
+        filename: file.name,
+        contentBase64: dataUrl
+      });
+
+      setExcelParsedData(parsed);
+
+      const defaultStudentKeys = new Set<string>();
+      for (const st of parsed.students) {
+        if (st.valid && !st.alreadyExists) {
+          defaultStudentKeys.add(getExcelRowKey(st.sheetName, st.rowNumber));
+        }
+      }
+      setExcelSelectedStudentKeys(defaultStudentKeys);
+
+      const defaultGuardianKeys = new Set<string>();
+      for (const g of parsed.guardians) {
+        if (g.valid && !g.alreadyExists) {
+          defaultGuardianKeys.add(getExcelRowKey(g.sheetName, g.rowNumber));
+        }
+      }
+      setExcelSelectedGuardianKeys(defaultGuardianKeys);
+      setExcelClassroomOverrides({});
+      setExcelStudentRelOverrides({});
+      setExcelGuardianRelOverrides({});
+      setExcelPreviewTab(parsed.students.length > 0 ? 'students' : 'guardians');
+    } catch (err) {
+      setExcelParsedData(null);
+      setExcelSelectedStudentKeys(new Set());
+      setExcelSelectedGuardianKeys(new Set());
+      setExcelError(err instanceof Error ? err.message : 'Erro ao analisar o ficheiro Excel.');
+    } finally {
+      setExcelParsing(false);
+    }
+  };
+
+  const handleCommitExcelImport = async () => {
+    if (!excelParsedData) return;
+
+    const selectedGuardians = excelCreateGuardianAccounts
+      ? excelParsedData.guardians
+          .filter(
+            (g) =>
+              g.valid &&
+              !g.alreadyExists &&
+              excelSelectedGuardianKeys.has(getExcelRowKey(g.sheetName, g.rowNumber))
+          )
+          .map((g) => {
+            const key = getExcelRowKey(g.sheetName, g.rowNumber);
+            const rel = (excelGuardianRelOverrides[key] ?? g.guardianRelationship ?? '').trim();
+            return {
+              name: g.name,
+              email: g.email,
+              phone: g.phone || undefined,
+              nif: g.nif || undefined,
+              guardianRelationship: rel || undefined
+            };
+          })
+      : [];
+
+    const selectedStudents = excelParsedData.students
+      .filter(
+        (st) =>
+          st.valid &&
+          !st.alreadyExists &&
+          excelSelectedStudentKeys.has(getExcelRowKey(st.sheetName, st.rowNumber))
+      )
+      .map((st) => {
+        const key = getExcelRowKey(st.sheetName, st.rowNumber);
+        const overrideClassId = excelClassroomOverrides[key];
+        const overrideCls = overrideClassId
+          ? classesList.find((c) => c.id === overrideClassId)
+          : undefined;
+        const rel = (excelStudentRelOverrides[key] ?? st.guardianRelationship ?? '').trim();
+        return {
+          name: st.name,
+          age: st.age,
+          classroomId: overrideCls?.id ?? st.matchedClassroomId ?? undefined,
+          classroomName: overrideCls?.name ?? st.matchedClassroomName ?? st.classroomName,
+          responsibleName: st.responsibleName,
+          guardianRelationship: rel || undefined,
+          guardianEmail: st.guardianEmail || undefined,
+          allergies: st.allergies,
+          medications: st.medications
+        };
+      });
+
+    if (selectedGuardians.length === 0 && selectedStudents.length === 0) {
+      setExcelError('Selecione pelo menos um aluno ou encarregado válido para importar.');
+      return;
+    }
+
+    setExcelCommitting(true);
+    setExcelError(null);
+    try {
+      const result = await portalApi.commitBulkImportExcel(authToken, {
+        guardians: selectedGuardians,
+        students: selectedStudents,
+        createGuardianAccounts: excelCreateGuardianAccounts
+      });
+
+      await loadOverview();
+      setExcelImportModalOpen(false);
+      setExcelParsedData(null);
+      setExcelFileName(null);
+      setExcelSelectedStudentKeys(new Set());
+      setExcelSelectedGuardianKeys(new Set());
+      setExcelClassroomOverrides({});
+      setExcelStudentRelOverrides({});
+      setExcelGuardianRelOverrides({});
+
+      const summaryParts: string[] = [];
+      if (result.createdStudentsCount > 0) {
+        summaryParts.push(`${result.createdStudentsCount} aluno(s) matriculado(s)`);
+      }
+      if (result.createdGuardiansCount > 0) {
+        summaryParts.push(`${result.createdGuardiansCount} encarregado(s) criado(s)`);
+      }
+      if (result.provisionalPasswordUsed) {
+        summaryParts.push(`1.º acesso com senha padrão (${result.provisionalPasswordUsed})`);
+      }
+      showToast(
+        summaryParts.length > 0
+          ? `Importação concluída: ${summaryParts.join(' • ')}.`
+          : 'Nenhum novo registo adicionado (duplicados ignorados).'
+      );
+    } catch (err) {
+      setExcelError(err instanceof Error ? err.message : 'Erro ao concluir importação Excel.');
+    } finally {
+      setExcelCommitting(false);
     }
   };
 
@@ -749,17 +1012,18 @@ export default function AdminSchoolDashboard({
 
   const handleCreateStaff = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newStaffName.trim() || !newStaffEmail.trim()) return;
+    if (!newStaffName.trim()) return;
     if (!newStaffUseDefaultPassword && newStaffPassword.length < 8) return;
     setSubmitting(true);
     try {
-      const { staff, temporaryPassword } = await portalApi.createStaff(authToken, {
+      const { staff, temporaryPassword, missingEmail } = await portalApi.createStaff(authToken, {
         name: newStaffName.trim(),
-        email: newStaffEmail.trim(),
+        email: newStaffEmail.trim() || undefined,
         password: newStaffUseDefaultPassword ? undefined : newStaffPassword,
         useDefaultPassword: newStaffUseDefaultPassword,
         requirePasswordChange: newStaffUseDefaultPassword ? true : newStaffRequireChange,
         accessRole: newStaffRole,
+        guardianRelationship: newStaffRole === 'Pais' ? newStaffGuardianRelationship.trim() || undefined : undefined,
         nif: newStaffNif.trim() || undefined
       });
       setStaffList((prev) => [staff, ...prev]);
@@ -772,9 +1036,12 @@ export default function AdminSchoolDashboard({
       setNewStaffUseDefaultPassword(true);
       setNewStaffRequireChange(true);
       setNewStaffNif('');
+      setNewStaffGuardianRelationship('');
       setAddStaffModalOpen(false);
       showToast(
-        temporaryPassword
+        missingEmail
+          ? `Cadastro incompleto de ${staff.name} guardado sem e-mail. Pode completar o e-mail mais tarde em "Editar".`
+          : temporaryPassword
           ? `Conta de ${staff.name} criada com a palavra-passe padrão (${temporaryPassword}). Será exigida nova senha no 1.º login.`
           : newStaffRole === 'Educadora (Tia)'
           ? `Educadora cadastrada como "${staff.name}" com o prefixo "Tia"!`
@@ -808,9 +1075,10 @@ export default function AdminSchoolDashboard({
   const handleOpenEditStaff = (staff: DbStaffMember) => {
     setEditStaffTarget(staff);
     setEditStaffName(staff.name);
-    setEditStaffEmail(staff.email);
+    setEditStaffEmail(staff.email.endsWith('@pendente.local') ? '' : staff.email);
     setEditStaffPhone(staff.phone || '');
     setEditStaffNif(staff.nif || '');
+    setEditStaffGuardianRelationship(staff.guardian_relationship || '');
     setEditStaffPassword('');
     setEditStaffResetDefault(false);
     setEditStaffRole(deriveStaffAccessRole(staff));
@@ -818,7 +1086,7 @@ export default function AdminSchoolDashboard({
 
   const handleUpdateStaff = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editStaffTarget || !editStaffName.trim() || !editStaffEmail.trim()) return;
+    if (!editStaffTarget || !editStaffName.trim()) return;
     if (!editStaffResetDefault && editStaffPassword.trim().length > 0 && editStaffPassword.trim().length < 8) {
       showToast('A nova palavra-passe deve ter pelo menos 8 caracteres.');
       return;
@@ -828,8 +1096,9 @@ export default function AdminSchoolDashboard({
     try {
       const { staff: updated, temporaryPassword } = await portalApi.updateStaff(authToken, editStaffTarget.id, {
         name: editStaffName.trim(),
-        email: editStaffEmail.trim(),
+        email: editStaffEmail.trim() || undefined,
         accessRole: editStaffRole,
+        guardianRelationship: editStaffRole === 'Pais' ? editStaffGuardianRelationship.trim() || undefined : undefined,
         nif: editStaffNif.trim(),
         phone: editStaffPhone.trim(),
         password: editStaffResetDefault ? undefined : editStaffPassword.trim() || undefined,
@@ -1763,6 +2032,17 @@ export default function AdminSchoolDashboard({
                       </button>
                       <button
                         type="button"
+                        onClick={() => {
+                          setBatchStudentInitialClassId('');
+                          setBatchStudentModalOpen(true);
+                        }}
+                        className="min-h-[40px] px-4 py-2 rounded-lg bg-[#fd9924] hover:bg-amber-600 text-white font-bold text-xs flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
+                      >
+                        <Users className="w-3.5 h-3.5" />
+                        <span>Matricular por Turma</span>
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => setAddStudentModalOpen(true)}
                         className="min-h-[40px] px-4 py-2 rounded-lg bg-[#ed145b] hover:bg-pink-600 text-white font-bold text-xs flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
                       >
@@ -2104,6 +2384,27 @@ export default function AdminSchoolDashboard({
                     <div className="flex items-center gap-2 flex-wrap">
                       <button
                         type="button"
+                        onClick={openExcelImportModal}
+                        className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-white border border-[#eee0d6] text-[#211a14] font-bold text-xs shadow-xs hover:bg-[#faebe1] transition-colors flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
+                        <span>Importar Excel</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setBatchStudentInitialClassId('');
+                          setBatchStudentModalOpen(true);
+                        }}
+                        className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#00a6c0] text-white font-bold text-xs shadow-sm hover:bg-sky-700 transition-colors flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Users className="w-4 h-4" />
+                        <span>Matricular em Massa por Turma</span>
+                      </button>
+
+                      <button
+                        type="button"
                         onClick={() => setAddStudentModalOpen(true)}
                         className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#fd9924] text-white font-bold text-xs shadow-sm hover:bg-amber-600 transition-colors flex items-center gap-1.5 cursor-pointer"
                       >
@@ -2138,6 +2439,7 @@ export default function AdminSchoolDashboard({
                               <th className="p-3.5">Lotação / Rácio</th>
                               <th className="p-3.5">Educadora Titular (Tia)</th>
                               <th className="p-3.5">Áreas Lúdicas</th>
+                              <th className="p-3.5 text-right">Ações</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-[#eee0d6]">
@@ -2172,6 +2474,19 @@ export default function AdminSchoolDashboard({
                                     ))}
                                   </div>
                                 </td>
+                                <td className="p-3.5 text-right whitespace-nowrap">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setBatchStudentInitialClassId(item.id);
+                                      setBatchStudentModalOpen(true);
+                                    }}
+                                    className="px-2.5 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Users className="w-3 h-3 text-[#fd9924]" />
+                                    <span>Matricular Alunos</span>
+                                  </button>
+                                </td>
                               </tr>
                             ))}
                           </tbody>
@@ -2199,8 +2514,9 @@ export default function AdminSchoolDashboard({
                               <th className="p-3.5 w-14">Nº</th>
                               <th className="p-3.5">Criança & Idade</th>
                               <th className="p-3.5">Turma & Tia</th>
-                              <th className="p-3.5">Encarregado</th>
+                              <th className="p-3.5">Encarregado & Relação</th>
                               <th className="p-3.5">Alergias / Cuidados</th>
+                              <th className="p-3.5 text-right">Ações</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-[#eee0d6]">
@@ -2215,7 +2531,16 @@ export default function AdminSchoolDashboard({
                                   <p className="font-semibold text-[#211a14]">{st.classroom_name}</p>
                                   <span className="text-[10px] text-[#00a6c0] font-bold">{formatEducatorName(st.teacher_name)}</span>
                                 </td>
-                                <td className="p-3.5 text-[#5c3f42] font-semibold">{st.responsible_name}</td>
+                                <td className="p-3.5">
+                                  <p className="text-[#5c3f42] font-semibold">{st.responsible_name}</p>
+                                  {st.guardian_relationship ? (
+                                    <span className="inline-block mt-0.5 px-2 py-0.5 rounded bg-amber-50 text-amber-900 border border-amber-200 font-bold text-[10px]">
+                                      {st.guardian_relationship}
+                                    </span>
+                                  ) : (
+                                    <span className="text-[10px] text-[#8c6b6d]">Relação a definir</span>
+                                  )}
+                                </td>
                                 <td className="p-3.5">
                                   {st.allergies && st.allergies.length > 0 ? (
                                     <span className="px-2 py-0.5 rounded bg-rose-50 text-rose-700 text-[10px] font-bold">
@@ -2224,6 +2549,16 @@ export default function AdminSchoolDashboard({
                                   ) : (
                                     <span className="text-[10px] text-[#8c6b6d]">Sem restrições</span>
                                   )}
+                                </td>
+                                <td className="p-3.5 text-right">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenEditStudent(st)}
+                                    className="px-2.5 py-1 rounded-lg bg-sky-50 hover:bg-sky-100 text-[#00a6c0] font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Pencil className="w-3 h-3" />
+                                    <span>Editar</span>
+                                  </button>
                                 </td>
                               </tr>
                             ))}
@@ -3509,14 +3844,25 @@ export default function AdminSchoolDashboard({
                       </p>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => setAddStaffModalOpen(true)}
-                      className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#ed145b] text-white font-bold text-xs shadow-sm hover:bg-pink-600 transition-colors flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Plus className="w-4 h-4" />
-                      <span>Cadastrar Utilizador</span>
-                    </button>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={openExcelImportModal}
+                        className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-white border border-[#eee0d6] text-[#211a14] font-bold text-xs shadow-xs hover:bg-[#faebe1] transition-colors flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
+                        <span>Importar Excel</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setAddStaffModalOpen(true)}
+                        className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#ed145b] text-white font-bold text-xs shadow-sm hover:bg-pink-600 transition-colors flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Plus className="w-4 h-4" />
+                        <span>Cadastrar Utilizador</span>
+                      </button>
+                    </div>
                   </div>
 
                   {defaultStaffPassword && (
@@ -3580,11 +3926,22 @@ export default function AdminSchoolDashboard({
                                 <p className="font-bold text-[#211a14]">
                                   {staff.role === 'educador' ? formatEducatorName(staff.name) : staff.name}
                                 </p>
-                                <span className="text-[10px] text-[#5c3f42]">{staff.email}</span>
+                                {staff.email.endsWith('@pendente.local') ? (
+                                  <span className="text-[10px] text-amber-700 font-semibold">
+                                    Sem e-mail (cadastro incompleto)
+                                  </span>
+                                ) : (
+                                  <span className="text-[10px] text-[#5c3f42]">{staff.email}</span>
+                                )}
                               </td>
                               <td className="p-3.5">
                                 <span className="font-semibold text-[#211a14] block">{staff.title}</span>
                                 <span className="text-[10px] text-[#5c3f42]">{staff.department}</span>
+                                {staff.role === 'pais' && staff.guardian_relationship && (
+                                  <span className="inline-block mt-0.5 px-2 py-0.5 rounded bg-amber-50 text-amber-900 border border-amber-200 font-bold text-[10px]">
+                                    Relação: {staff.guardian_relationship}
+                                  </span>
+                                )}
                               </td>
                               <td className="p-3.5">
                                 <span
@@ -3603,7 +3960,12 @@ export default function AdminSchoolDashboard({
                                 </span>
                               </td>
                               <td className="p-3.5">
-                                {staff.last_access?.includes('1.º acesso') || staff.last_access?.includes('1.º Acesso') ? (
+                                {staff.last_access?.includes('Cadastro incompleto') ? (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-bold text-[10px]">
+                                    <AlertCircle className="w-3 h-3" />
+                                    <span>Dados Incompletos</span>
+                                  </span>
+                                ) : staff.last_access?.includes('1.º acesso') || staff.last_access?.includes('1.º Acesso') ? (
                                   <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-bold text-[10px]">
                                     <Clock className="w-3 h-3" />
                                     <span>1.º Acesso Pendente</span>
@@ -4224,13 +4586,14 @@ export default function AdminSchoolDashboard({
               </div>
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className="font-bold text-[#5c3f42] block mb-1">Turma *</label>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Turma (Opcional)</label>
                   {classesList.length > 0 ? (
                     <select
                       value={studentClassroom}
                       onChange={(e) => setStudentClassroom(e.target.value)}
                       className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-white"
                     >
+                      <option value="">A definir</option>
                       {classesList.map((c) => (
                         <option key={c.id} value={c.name}>
                           {c.name}
@@ -4240,19 +4603,17 @@ export default function AdminSchoolDashboard({
                   ) : (
                     <input
                       type="text"
-                      required
                       value={studentClassroom}
                       onChange={(e) => setStudentClassroom(e.target.value)}
-                      placeholder="Ex: Maternal I"
+                      placeholder="Ex: Maternal I (ou vazio)"
                       className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
                     />
                   )}
                 </div>
                 <div>
-                  <label className="font-bold text-[#5c3f42] block mb-1">Idade *</label>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Idade (Opcional)</label>
                   <input
                     type="text"
-                    required
                     value={studentAge}
                     onChange={(e) => setStudentAge(e.target.value)}
                     placeholder="Ex: 2 anos e 4 meses"
@@ -4260,16 +4621,32 @@ export default function AdminSchoolDashboard({
                   />
                 </div>
               </div>
-              <div>
-                <label className="font-bold text-[#5c3f42] block mb-1">Nome do Encarregado *</label>
-                <input
-                  type="text"
-                  required
-                  value={studentResponsible}
-                  onChange={(e) => setStudentResponsible(e.target.value)}
-                  placeholder="Ex: Helena Oliveira"
-                  className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Nome do Encarregado (Opcional)</label>
+                  <input
+                    type="text"
+                    value={studentResponsible}
+                    onChange={(e) => setStudentResponsible(e.target.value)}
+                    placeholder="Opcional (padrão: A definir)"
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
+                  />
+                </div>
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Tipo de Relação (Opcional)</label>
+                  <select
+                    value={studentGuardianRelationship}
+                    onChange={(e) => setStudentGuardianRelationship(e.target.value)}
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-white"
+                  >
+                    <option value="">A definir</option>
+                    {GUARDIAN_RELATIONSHIP_OPTIONS.map((rel) => (
+                      <option key={rel} value={rel}>
+                        {rel}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
               <div>
                 <label className="font-bold text-[#5c3f42] block mb-1">E-mail do Encarregado (para ligar ao Portal dos Pais)</label>
@@ -4308,6 +4685,129 @@ export default function AdminSchoolDashboard({
         </div>
       )}
 
+      {/* MODAL: EDITAR CRIANÇA & ENCARREGADO */}
+      {editStudentTarget && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-60 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl border border-[#eee0d6]">
+            <div className="flex items-center justify-between pb-3 border-b border-[#eee0d6]">
+              <h3 className="font-bold text-sm text-[#211a14] font-['Quicksand']">
+                Editar Criança & Relação do Encarregado
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditStudentTarget(null)}
+                className="p-1 text-[#8c6b6d] cursor-pointer"
+                aria-label="Fechar modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleUpdateStudent} className="space-y-3 text-xs">
+              <div>
+                <label className="font-bold text-[#5c3f42] block mb-1">Nome da Criança *</label>
+                <input
+                  type="text"
+                  required
+                  value={editStudentName}
+                  onChange={(e) => setEditStudentName(e.target.value)}
+                  className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Turma</label>
+                  <select
+                    value={editStudentClassroom}
+                    onChange={(e) => setEditStudentClassroom(e.target.value)}
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-white"
+                  >
+                    <option value="">A definir</option>
+                    {classesList.map((c) => (
+                      <option key={c.id} value={c.name}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Idade</label>
+                  <input
+                    type="text"
+                    value={editStudentAge}
+                    onChange={(e) => setEditStudentAge(e.target.value)}
+                    placeholder="Opcional"
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Nome do Encarregado</label>
+                  <input
+                    type="text"
+                    value={editStudentResponsible}
+                    onChange={(e) => setEditStudentResponsible(e.target.value)}
+                    placeholder="A definir"
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
+                  />
+                </div>
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Tipo de Relação</label>
+                  <select
+                    value={editStudentGuardianRelationship}
+                    onChange={(e) => setEditStudentGuardianRelationship(e.target.value)}
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-white"
+                  >
+                    <option value="">A definir</option>
+                    {GUARDIAN_RELATIONSHIP_OPTIONS.map((rel) => (
+                      <option key={rel} value={rel}>
+                        {rel}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="font-bold text-[#5c3f42] block mb-1">E-mail do Encarregado (Opcional)</label>
+                <input
+                  type="email"
+                  value={editStudentGuardianEmail}
+                  onChange={(e) => setEditStudentGuardianEmail(e.target.value)}
+                  placeholder="pais@exemplo.com"
+                  className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
+                />
+              </div>
+              <div>
+                <label className="font-bold text-[#5c3f42] block mb-1">Alergias (separadas por vírgula)</label>
+                <input
+                  type="text"
+                  value={editStudentAllergies}
+                  onChange={(e) => setEditStudentAllergies(e.target.value)}
+                  placeholder="Ex: Lactose"
+                  className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setEditStudentTarget(null)}
+                  className="px-4 py-2 bg-[#faebe1] text-[#5c3f42] rounded-xl font-bold cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="px-4 py-2 bg-[#00a6c0] text-white rounded-xl font-bold hover:bg-sky-700 cursor-pointer disabled:opacity-60"
+                >
+                  {submitting ? 'A guardar...' : 'Guardar Alterações'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* MODAL: CADASTRAR COLABORADOR / EDUCADORA / ENCARREGADO */}
       {addStaffModalOpen && (
         <div role="dialog" aria-modal="true" className="fixed inset-0 z-60 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
@@ -4339,6 +4839,26 @@ export default function AdminSchoolDashboard({
                 </select>
               </div>
 
+              {newStaffRole === 'Pais' && (
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">
+                    Tipo de Relação / Parentesco com a Criança (Opcional)
+                  </label>
+                  <select
+                    value={newStaffGuardianRelationship}
+                    onChange={(e) => setNewStaffGuardianRelationship(e.target.value)}
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-white"
+                  >
+                    <option value="">A definir</option>
+                    {GUARDIAN_RELATIONSHIP_OPTIONS.map((rel) => (
+                      <option key={rel} value={rel}>
+                        {rel}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               <div>
                 <label className="font-bold text-[#5c3f42] block mb-1">
                   Nome Completo *
@@ -4360,13 +4880,12 @@ export default function AdminSchoolDashboard({
 
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className="font-bold text-[#5c3f42] block mb-1">E-mail de Acesso *</label>
+                  <label className="font-bold text-[#5c3f42] block mb-1">E-mail de Acesso (Opcional)</label>
                   <input
                     type="email"
-                    required
                     value={newStaffEmail}
                     onChange={(e) => setNewStaffEmail(e.target.value)}
-                    placeholder="email@mayelinkids.com"
+                    placeholder="Opcional — pode completar depois"
                     className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-[#fff8f5]"
                   />
                 </div>
@@ -4509,6 +5028,26 @@ export default function AdminSchoolDashboard({
                 )}
               </div>
 
+              {editStaffRole === 'Pais' && (
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">
+                    Tipo de Relação / Parentesco com a Criança (Opcional)
+                  </label>
+                  <select
+                    value={editStaffGuardianRelationship}
+                    onChange={(e) => setEditStaffGuardianRelationship(e.target.value)}
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-white"
+                  >
+                    <option value="">A definir</option>
+                    {GUARDIAN_RELATIONSHIP_OPTIONS.map((rel) => (
+                      <option key={rel} value={rel}>
+                        {rel}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               <div>
                 <label className="font-bold text-[#5c3f42] block mb-1">
                   Nome Completo *
@@ -4528,12 +5067,12 @@ export default function AdminSchoolDashboard({
               </div>
 
               <div>
-                <label className="font-bold text-[#5c3f42] block mb-1">E-mail de Acesso *</label>
+                <label className="font-bold text-[#5c3f42] block mb-1">E-mail de Acesso (Opcional)</label>
                 <input
                   type="email"
-                  required
                   value={editStaffEmail}
                   onChange={(e) => setEditStaffEmail(e.target.value)}
+                  placeholder="Preencha para concluir o acesso por e-mail"
                   className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-[#fff8f5]"
                 />
               </div>
@@ -5831,6 +6370,590 @@ export default function AdminSchoolDashboard({
         </div>
       )}
 
+      {/* MODAL: IMPORTAR ALUNOS & ENCARREGADOS EM MASSA VIA EXCEL */}
+      {excelImportModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="excel-import-modal-title"
+          className="fixed inset-0 z-60 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto"
+        >
+          <div className="bg-white rounded-3xl max-w-4xl w-full max-h-[92vh] flex flex-col shadow-2xl border border-[#eee0d6] overflow-hidden">
+            {/* Cabeçalho */}
+            <div className="px-6 py-4 border-b border-[#eee0d6] flex items-center justify-between bg-[#fff8f5]">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
+                  <FileSpreadsheet className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3
+                    id="excel-import-modal-title"
+                    className="font-bold text-sm text-[#211a14] font-['Quicksand']"
+                  >
+                    Importar Alunos e Encarregados via Excel
+                  </h3>
+                  <p className="text-[11px] text-[#5c3f42]">
+                    Carregue um ficheiro .xlsx ou .csv para matricular crianças e criar contas de encarregados em massa
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setExcelImportModalOpen(false)}
+                className="p-1.5 text-[#8c6b6d] hover:text-[#211a14] cursor-pointer"
+                aria-label="Fechar modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Corpo rolável */}
+            <div className="p-6 space-y-4 overflow-y-auto flex-1 text-xs">
+              {/* Modelo Excel & Upload */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div className="p-4 rounded-2xl border border-[#eee0d6] bg-[#fff8f5] flex flex-col justify-between gap-3">
+                  <div className="space-y-1">
+                    <p className="font-bold text-[#211a14]">1. Descarregar Modelo</p>
+                    <p className="text-[11px] text-[#5c3f42]">
+                      Folha Excel pronta com exemplos de colunas (Criança, Idade, Turma, Alergias, Encarregado, Relação, E-mail, Telefone, NIF).
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={excelDownloadingTemplate}
+                    onClick={handleDownloadExcelTemplate}
+                    className="w-full min-h-[38px] px-3 py-2 rounded-xl bg-white border border-[#eee0d6] hover:bg-[#faebe1] text-[#211a14] font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+                  >
+                    <Download className="w-3.5 h-3.5 text-[#ed145b]" />
+                    <span>{excelDownloadingTemplate ? 'A gerar modelo...' : 'Baixar Modelo (.xlsx)'}</span>
+                  </button>
+                </div>
+
+                <label className="md:col-span-2 p-4 rounded-2xl border-2 border-dashed border-[#e8d5c8] bg-white hover:border-emerald-500 transition-colors cursor-pointer flex flex-col sm:flex-row items-center justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0">
+                      <Upload className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <p className="font-bold text-[#211a14]">
+                        {excelFileName
+                          ? `Ficheiro carregado: ${excelFileName}`
+                          : '2. Selecionar Ficheiro Excel (.xlsx) ou CSV'}
+                      </p>
+                      <p className="text-[11px] text-[#5c3f42]">
+                        Aceita folha única, folhas separadas ou listas com dados incompletos (até 4 MB).
+                      </p>
+                    </div>
+                  </div>
+                  <span className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shrink-0">
+                    {excelParsing ? 'A analisar...' : 'Escolher Excel'}
+                  </span>
+                  <input
+                    type="file"
+                    accept=".xlsx,.csv,.tsv,.txt"
+                    onChange={handleExcelFileSelect}
+                    className="sr-only"
+                  />
+                </label>
+              </div>
+
+              {defaultStaffPassword && (
+                <div className="p-3 rounded-2xl bg-amber-50/80 border border-amber-200 text-amber-950 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px]">
+                  <span>
+                    Novas contas de encarregados criadas por Excel recebem a palavra-passe provisória de 1.º acesso e definem a sua senha pessoal ao entrar.
+                  </span>
+                  <span className="font-mono font-extrabold bg-white px-2.5 py-1 rounded-lg border border-amber-200 select-all shrink-0">
+                    {defaultStaffPassword}
+                  </span>
+                </div>
+              )}
+
+              {excelParsedData && excelParsedData.warnings.length > 0 && (
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 space-y-1 text-[11px]">
+                  {excelParsedData.warnings.map((w, idx) => (
+                    <p key={idx} className="flex items-start gap-1.5">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-700" />
+                      <span>{w}</span>
+                    </p>
+                  ))}
+                </div>
+              )}
+
+              {excelError && (
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 flex items-start gap-2 text-[11px]">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span className="font-semibold">{excelError}</span>
+                </div>
+              )}
+
+              {excelParsedData && (() => {
+                const newStudents = excelParsedData.students.filter((st) => st.valid && !st.alreadyExists);
+                const newGuardians = excelParsedData.guardians.filter((g) => g.valid && !g.alreadyExists);
+                const invalidStudentsCount = excelParsedData.students.filter((st) => !st.valid).length;
+                const invalidGuardiansCount = excelParsedData.guardians.filter((g) => !g.valid).length;
+
+                return (
+                  <div className="space-y-3">
+                    {/* Resumo e abas */}
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-[#fff8f5] p-3 rounded-2xl border border-[#eee0d6]">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setExcelPreviewTab('students')}
+                          className={`px-3 py-1.5 rounded-xl font-bold text-xs transition-colors cursor-pointer ${
+                            excelPreviewTab === 'students'
+                              ? 'bg-[#fd9924] text-white'
+                              : 'bg-white border border-[#eee0d6] text-[#5c3f42]'
+                          }`}
+                        >
+                          Alunos ({excelParsedData.students.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setExcelPreviewTab('guardians')}
+                          className={`px-3 py-1.5 rounded-xl font-bold text-xs transition-colors cursor-pointer ${
+                            excelPreviewTab === 'guardians'
+                              ? 'bg-[#ed145b] text-white'
+                              : 'bg-white border border-[#eee0d6] text-[#5c3f42]'
+                          }`}
+                        >
+                          Encarregados ({excelParsedData.guardians.length})
+                        </button>
+                        <span className="text-[11px] font-bold text-emerald-700 px-2">
+                          Selecionados: {excelSelectedStudentKeys.size} aluno(s) •{' '}
+                          {excelCreateGuardianAccounts ? excelSelectedGuardianKeys.size : 0} encarregado(s)
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-2 flex-wrap">
+                        {excelPreviewTab === 'students' && newStudents.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (excelSelectedStudentKeys.size === newStudents.length) {
+                                setExcelSelectedStudentKeys(new Set());
+                              } else {
+                                setExcelSelectedStudentKeys(
+                                  new Set(newStudents.map((st) => getExcelRowKey(st.sheetName, st.rowNumber)))
+                                );
+                              }
+                            }}
+                            className="px-2.5 py-1.5 rounded-xl bg-white border border-[#eee0d6] font-bold text-[11px] text-[#211a14] hover:bg-[#faebe1] cursor-pointer"
+                          >
+                            {excelSelectedStudentKeys.size === newStudents.length
+                              ? 'Desmarcar Alunos'
+                              : 'Selecionar Novos Alunos'}
+                          </button>
+                        )}
+                        {excelPreviewTab === 'guardians' && newGuardians.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (excelSelectedGuardianKeys.size === newGuardians.length) {
+                                setExcelSelectedGuardianKeys(new Set());
+                              } else {
+                                setExcelSelectedGuardianKeys(
+                                  new Set(newGuardians.map((g) => getExcelRowKey(g.sheetName, g.rowNumber)))
+                                );
+                              }
+                            }}
+                            className="px-2.5 py-1.5 rounded-xl bg-white border border-[#eee0d6] font-bold text-[11px] text-[#211a14] hover:bg-[#faebe1] cursor-pointer"
+                          >
+                            {excelSelectedGuardianKeys.size === newGuardians.length
+                              ? 'Desmarcar Encarregados'
+                              : 'Selecionar Novos Encarregados'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Aplicar Turma em Massa no Excel */}
+                    {excelPreviewTab === 'students' && classesList.length > 0 && excelParsedData.students.length > 0 && (
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-2.5 rounded-xl bg-sky-50/70 border border-sky-200 text-[11px]">
+                        <span className="font-bold text-[#211a14]">
+                          Atribuir turma em massa aos alunos do ficheiro:
+                        </span>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <select
+                            value={excelBulkTargetClassId || classesList[0]?.id || ''}
+                            onChange={(e) => setExcelBulkTargetClassId(e.target.value)}
+                            className="p-1.5 rounded-lg border border-sky-200 bg-white font-semibold text-[#211a14]"
+                          >
+                            {classesList.map((c) => (
+                              <option key={c.id} value={c.id}>
+                                {c.name}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const targetId = excelBulkTargetClassId || classesList[0]?.id;
+                              if (!targetId) return;
+                              setExcelClassroomOverrides((prev) => {
+                                const next = { ...prev };
+                                for (const st of excelParsedData.students) {
+                                  if (!st.classroomExists) {
+                                    next[getExcelRowKey(st.sheetName, st.rowNumber)] = targetId;
+                                  }
+                                }
+                                return next;
+                              });
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg bg-white border border-sky-300 text-sky-900 font-bold hover:bg-sky-100 cursor-pointer"
+                          >
+                            Aplicar aos Sem Turma
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const targetId = excelBulkTargetClassId || classesList[0]?.id;
+                              if (!targetId) return;
+                              const next: Record<string, string> = {};
+                              for (const st of excelParsedData.students) {
+                                next[getExcelRowKey(st.sheetName, st.rowNumber)] = targetId;
+                              }
+                              setExcelClassroomOverrides(next);
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg bg-[#00a6c0] text-white font-bold hover:bg-sky-700 cursor-pointer"
+                          >
+                            Aplicar a Todos
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Tabela de Alunos */}
+                    {excelPreviewTab === 'students' && (
+                      <div className="border border-[#eee0d6] rounded-2xl overflow-hidden">
+                        {excelParsedData.students.length === 0 ? (
+                          <div className="p-6 text-center text-xs text-[#5c3f42]">
+                            Nenhum aluno encontrado neste ficheiro (apenas encarregados).
+                          </div>
+                        ) : (
+                          <div className="overflow-x-auto max-h-72 overflow-y-auto">
+                            <table className="w-full text-left text-xs">
+                              <thead className="bg-[#fff8f5] border-b border-[#eee0d6] text-[#5c3f42] font-bold uppercase text-[10px] sticky top-0 z-10">
+                                <tr>
+                                  <th className="p-2.5 w-8">Imp.</th>
+                                  <th className="p-2.5">Linha & Criança</th>
+                                  <th className="p-2.5">Turma</th>
+                                  <th className="p-2.5">Encarregado & E-mail</th>
+                                  <th className="p-2.5">Relação</th>
+                                  <th className="p-2.5">Alergias</th>
+                                  <th className="p-2.5">Estado</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-[#eee0d6]">
+                                {excelParsedData.students.map((st) => {
+                                  const key = getExcelRowKey(st.sheetName, st.rowNumber);
+                                  const disabled = !st.valid || st.alreadyExists;
+                                  const checked = !disabled && excelSelectedStudentKeys.has(key);
+                                  const overrideClassId = excelClassroomOverrides[key] ?? st.matchedClassroomId ?? '';
+                                  const studentRel = excelStudentRelOverrides[key] ?? st.guardianRelationship ?? '';
+                                  return (
+                                    <tr
+                                      key={key}
+                                      className={disabled ? 'bg-stone-50 opacity-70' : 'hover:bg-[#fff1e7]/60'}
+                                    >
+                                      <td className="p-2.5">
+                                        <input
+                                          type="checkbox"
+                                          disabled={disabled}
+                                          checked={checked}
+                                          onChange={(e) => {
+                                            setExcelSelectedStudentKeys((prev) => {
+                                              const next = new Set(prev);
+                                              if (e.target.checked) next.add(key);
+                                              else next.delete(key);
+                                              return next;
+                                            });
+                                          }}
+                                          className="accent-[#fd9924]"
+                                        />
+                                      </td>
+                                      <td className="p-2.5">
+                                        <p className="font-bold text-[#211a14]">{st.name || '—'}</p>
+                                        <span className="text-[10px] text-[#5c3f42]">
+                                          Linha {st.rowNumber} ({st.sheetName}) • {st.age}
+                                        </span>
+                                      </td>
+                                      <td className="p-2.5">
+                                        {classesList.length > 0 && !disabled ? (
+                                          <select
+                                            value={overrideClassId}
+                                            onChange={(e) =>
+                                              setExcelClassroomOverrides((prev) => ({
+                                                ...prev,
+                                                [key]: e.target.value
+                                              }))
+                                            }
+                                            className="w-full max-w-[170px] p-1.5 rounded-lg border border-[#eee0d6] bg-white text-[11px]"
+                                          >
+                                            {!st.classroomExists && (
+                                              <option value="">
+                                                {st.classroomName === 'A definir' || !st.classroomName
+                                                  ? 'A definir'
+                                                  : `${st.classroomName} (Nova / Texto)`}
+                                              </option>
+                                            )}
+                                            {classesList.map((c) => (
+                                              <option key={c.id} value={c.id}>
+                                                {c.name}
+                                              </option>
+                                            ))}
+                                          </select>
+                                        ) : (
+                                          <span className="font-semibold text-[#211a14]">{st.classroomName || 'A definir'}</span>
+                                        )}
+                                      </td>
+                                      <td className="p-2.5">
+                                        <p className="font-semibold text-[#211a14]">{st.responsibleName || 'A definir'}</p>
+                                        <span className="text-[10px] text-[#5c3f42] block">
+                                          {st.guardianEmail || 'Sem e-mail'}
+                                          {st.guardianPhone ? ` • ${st.guardianPhone}` : ''}
+                                        </span>
+                                      </td>
+                                      <td className="p-2.5">
+                                        {!disabled ? (
+                                          <select
+                                            value={studentRel}
+                                            onChange={(e) =>
+                                              setExcelStudentRelOverrides((prev) => ({
+                                                ...prev,
+                                                [key]: e.target.value
+                                              }))
+                                            }
+                                            className="w-full max-w-[130px] p-1.5 rounded-lg border border-[#eee0d6] bg-white text-[11px]"
+                                          >
+                                            <option value="">A definir</option>
+                                            {GUARDIAN_RELATIONSHIP_OPTIONS.map((rel) => (
+                                              <option key={rel} value={rel}>
+                                                {rel}
+                                              </option>
+                                            ))}
+                                          </select>
+                                        ) : (
+                                          <span className="text-[10px] text-[#5c3f42]">{studentRel || 'A definir'}</span>
+                                        )}
+                                      </td>
+                                      <td className="p-2.5">
+                                        <span className="text-[10px] text-[#5c3f42]">
+                                          {st.allergies.length > 0 ? st.allergies.join(', ') : 'Sem restrições'}
+                                        </span>
+                                      </td>
+                                      <td className="p-2.5">
+                                        {!st.valid ? (
+                                          <span className="px-2 py-0.5 rounded bg-rose-100 text-rose-800 font-bold text-[10px]">
+                                            {st.validationError}
+                                          </span>
+                                        ) : st.alreadyExists ? (
+                                          <span className="px-2 py-0.5 rounded bg-stone-200 text-stone-700 font-bold text-[10px]">
+                                            {st.duplicateReason || 'Duplicado'}
+                                          </span>
+                                        ) : st.incompleteFields && st.incompleteFields.length > 0 ? (
+                                          <div className="space-y-0.5">
+                                            <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-900 font-bold text-[10px] inline-block">
+                                              Incompleto (será cadastrado)
+                                            </span>
+                                            <span className="block text-[9px] text-amber-800 max-w-[180px] leading-tight">
+                                              Falta: {st.incompleteFields.join(', ')}
+                                            </span>
+                                          </div>
+                                        ) : (
+                                          <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold text-[10px]">
+                                            Pronto a matricular
+                                          </span>
+                                        )}
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Tabela de Encarregados */}
+                    {excelPreviewTab === 'guardians' && (
+                      <div className="border border-[#eee0d6] rounded-2xl overflow-hidden">
+                        {excelParsedData.guardians.length === 0 ? (
+                          <div className="p-6 text-center text-xs text-[#5c3f42]">
+                            Nenhum encarregado identificado no ficheiro.
+                          </div>
+                        ) : (
+                          <div className="overflow-x-auto max-h-72 overflow-y-auto">
+                            <table className="w-full text-left text-xs">
+                              <thead className="bg-[#fff8f5] border-b border-[#eee0d6] text-[#5c3f42] font-bold uppercase text-[10px] sticky top-0 z-10">
+                                <tr>
+                                  <th className="p-2.5 w-8">Criar</th>
+                                  <th className="p-2.5">Encarregado</th>
+                                  <th className="p-2.5">Relação</th>
+                                  <th className="p-2.5">E-mail de Acesso</th>
+                                  <th className="p-2.5">Telefone & NIF</th>
+                                  <th className="p-2.5">Estado</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-[#eee0d6]">
+                                {excelParsedData.guardians.map((g) => {
+                                  const key = getExcelRowKey(g.sheetName, g.rowNumber);
+                                  const disabled = !g.valid || g.alreadyExists || !excelCreateGuardianAccounts;
+                                  const checked = !disabled && excelSelectedGuardianKeys.has(key);
+                                  const guardianRel = excelGuardianRelOverrides[key] ?? g.guardianRelationship ?? '';
+                                  return (
+                                    <tr
+                                      key={key}
+                                      className={!g.valid || g.alreadyExists ? 'bg-stone-50 opacity-70' : 'hover:bg-[#fff1e7]/60'}
+                                    >
+                                      <td className="p-2.5">
+                                        <input
+                                          type="checkbox"
+                                          disabled={disabled}
+                                          checked={checked}
+                                          onChange={(e) => {
+                                            setExcelSelectedGuardianKeys((prev) => {
+                                              const next = new Set(prev);
+                                              if (e.target.checked) next.add(key);
+                                              else next.delete(key);
+                                              return next;
+                                            });
+                                          }}
+                                          className="accent-[#ed145b]"
+                                        />
+                                      </td>
+                                      <td className="p-2.5">
+                                        <p className="font-bold text-[#211a14]">{g.name || '—'}</p>
+                                        <span className="text-[10px] text-[#5c3f42]">
+                                          Linha {g.rowNumber} ({g.sheetName})
+                                        </span>
+                                      </td>
+                                      <td className="p-2.5">
+                                        {!disabled ? (
+                                          <select
+                                            value={guardianRel}
+                                            onChange={(e) =>
+                                              setExcelGuardianRelOverrides((prev) => ({
+                                                ...prev,
+                                                [key]: e.target.value
+                                              }))
+                                            }
+                                            className="w-full max-w-[130px] p-1.5 rounded-lg border border-[#eee0d6] bg-white text-[11px]"
+                                          >
+                                            <option value="">A definir</option>
+                                            {GUARDIAN_RELATIONSHIP_OPTIONS.map((rel) => (
+                                              <option key={rel} value={rel}>
+                                                {rel}
+                                              </option>
+                                            ))}
+                                          </select>
+                                        ) : (
+                                          <span className="text-[10px] text-[#5c3f42]">{guardianRel || 'A definir'}</span>
+                                        )}
+                                      </td>
+                                      <td className="p-2.5 font-mono text-[11px] text-[#211a14]">
+                                        {g.email || (
+                                          <span className="text-amber-700 font-sans font-semibold">
+                                            Provisório (sem e-mail)
+                                          </span>
+                                        )}
+                                      </td>
+                                      <td className="p-2.5 text-[11px] text-[#5c3f42]">
+                                        {[g.phone, g.nif ? `NIF: ${g.nif}` : ''].filter(Boolean).join(' • ') || '—'}
+                                      </td>
+                                      <td className="p-2.5">
+                                        {!g.valid ? (
+                                          <span className="px-2 py-0.5 rounded bg-rose-100 text-rose-800 font-bold text-[10px]">
+                                            {g.validationError}
+                                          </span>
+                                        ) : g.alreadyExists ? (
+                                          <span className="px-2 py-0.5 rounded bg-sky-100 text-sky-800 font-bold text-[10px]">
+                                            Já registado (será associado)
+                                          </span>
+                                        ) : g.incompleteFields && g.incompleteFields.length > 0 ? (
+                                          <div className="space-y-0.5">
+                                            <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-900 font-bold text-[10px] inline-block">
+                                              Incompleto (será criado)
+                                            </span>
+                                            <span className="block text-[9px] text-amber-800 max-w-[180px] leading-tight">
+                                              {g.incompleteFields.join(', ')}
+                                            </span>
+                                          </div>
+                                        ) : (
+                                          <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold text-[10px]">
+                                            Nova conta (1.º acesso)
+                                          </span>
+                                        )}
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {(invalidStudentsCount > 0 || invalidGuardiansCount > 0) && (
+                      <p className="text-[11px] text-rose-700 font-semibold">
+                        Registos totalmente vazios ou sem identificação são ignorados ({invalidStudentsCount} aluno(s), {invalidGuardiansCount} encarregado(s)).
+                      </p>
+                    )}
+
+                    <label className="flex items-center gap-2 text-xs font-semibold text-[#5c3f42] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={excelCreateGuardianAccounts}
+                        onChange={(e) => setExcelCreateGuardianAccounts(e.target.checked)}
+                        className="accent-[#ed145b]"
+                      />
+                      <span>
+                        Criar automaticamente contas no Portal dos Pais para novos encarregados e associar aos respetivos alunos
+                      </span>
+                    </label>
+                  </div>
+                );
+              })()}
+            </div>
+
+            {/* Rodapé */}
+            <div className="px-6 py-4 border-t border-[#eee0d6] bg-[#fff8f5] flex items-center justify-between gap-3 text-xs">
+              <span className="text-[11px] text-[#5c3f42]">
+                Duplicados existentes na base de dados são ignorados automaticamente.
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setExcelImportModalOpen(false)}
+                  className="px-4 py-2 bg-white border border-[#eee0d6] text-[#5c3f42] rounded-xl font-bold cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    excelCommitting ||
+                    (excelSelectedStudentKeys.size === 0 &&
+                      (!excelCreateGuardianAccounts || excelSelectedGuardianKeys.size === 0))
+                  }
+                  onClick={handleCommitExcelImport}
+                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>
+                    {excelCommitting
+                      ? 'A cadastrar...'
+                      : `Confirmar Cadastro (${excelSelectedStudentKeys.size + (excelCreateGuardianAccounts ? excelSelectedGuardianKeys.size : 0)})`}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* MODAL: IMPORTAR SISTEMA DE FACTURAÇÃO FACTPLUS */}
       {importFactPlusModalOpen && (
         <div
@@ -6264,6 +7387,31 @@ export default function AdminSchoolDashboard({
           </div>
         </div>
       )}
+
+      <BatchEnrollByClassModal
+        open={batchStudentModalOpen}
+        onClose={() => setBatchStudentModalOpen(false)}
+        authToken={authToken}
+        classrooms={classesList}
+        initialClassroomId={batchStudentInitialClassId}
+        onEnrolled={(result) => {
+          setStudentsList((prev) => [...prev, ...result.students]);
+          if (result.classroomName && result.classroomName !== 'A definir') {
+            setClassesList((prev) =>
+              prev.map((c) =>
+                c.name === result.classroomName
+                  ? { ...c, enrolled: (c.enrolled || 0) + result.createdCount }
+                  : c
+              )
+            );
+          }
+          showToast(
+            `${result.createdCount} criança(s) matriculada(s) em massa na turma "${result.classroomName}"${
+              result.skippedCount > 0 ? ` (${result.skippedCount} ignorada(s) por duplicado)` : ''
+            }!`
+          );
+        }}
+      />
     </div>
   );
 }

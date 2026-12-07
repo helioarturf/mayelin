@@ -13,7 +13,7 @@ async function startServer() {
   const httpServer = http.createServer(app);
   const port = Number(process.env.PORT) || 3000;
 
-  app.use(express.json({ limit: '6mb' }));
+  app.use(express.json({ limit: '8mb' }));
 
   // Mount API routes
   app.use('/api', createApiRouter());
@@ -26,11 +26,12 @@ async function startServer() {
     });
   } else {
     const { createServer: createViteServer } = await import('vite');
+    const enableHmr = process.env.ENABLE_HMR === 'true' && process.env.DISABLE_HMR !== 'true';
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
-        watch: process.env.DISABLE_HMR === 'true' ? null : {}
+        hmr: enableHmr ? { server: httpServer } : false,
+        watch: enableHmr ? {} : null
       },
       appType: 'spa'
     });
