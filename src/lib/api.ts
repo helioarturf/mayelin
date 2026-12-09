@@ -68,6 +68,7 @@ export interface DbStudent {
   guardian_user_id: string | null;
   responsible_name: string;
   guardian_relationship?: string | null;
+  guardian_phone?: string | null;
   teacher_name: string;
   allergies: string[];
   medications: string[];
@@ -422,6 +423,24 @@ export interface AdminOverviewResponse {
   pickupAuthorizations: DbPickupAuthorization[];
 }
 
+export type DatabaseResetScope = 'operational' | 'all_except_self' | 'full_wipe';
+
+export interface DatabaseResetResponse {
+  ok: boolean;
+  scope: DatabaseResetScope;
+  clearedTables: string[];
+  remainingUsersCount: number;
+  requiresRelogin: boolean;
+}
+
+export interface DeleteClassroomResponse {
+  ok: boolean;
+  deletedId: string;
+  deletedName: string;
+  reassignedCount: number;
+  targetClassroom: DbClassroom | null;
+}
+
 export interface EducatorWorkspaceResponse {
   classrooms: DbClassroom[];
   students: DbStudent[];
@@ -642,6 +661,23 @@ export const portalApi = {
     );
   },
 
+  deleteClassroom(
+    token: string,
+    id: string,
+    payload?: { targetClassroomId?: string }
+  ): Promise<DeleteClassroomResponse> {
+    return apiRequest<DeleteClassroomResponse>(
+      `/api/admin/classrooms/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+        body: payload?.targetClassroomId
+          ? JSON.stringify({ targetClassroomId: payload.targetClassroomId })
+          : undefined
+      },
+      token
+    );
+  },
+
   // Pedagogical Direction
   getPedagogicalOverview(token: string): Promise<PedagogicalOverviewResponse> {
     return apiRequest<PedagogicalOverviewResponse>('/api/pedagogica/overview', {}, token);
@@ -745,6 +781,7 @@ export const portalApi = {
       responsibleName?: string;
       guardianRelationship?: string;
       guardianEmail?: string;
+      guardianPhone?: string;
       allergies?: string[];
       medications?: string[];
     }
@@ -766,6 +803,7 @@ export const portalApi = {
       responsibleName?: string;
       guardianRelationship?: string;
       guardianEmail?: string;
+      guardianPhone?: string;
       allergies?: string[];
       medications?: string[];
     }
@@ -788,6 +826,7 @@ export const portalApi = {
         responsibleName?: string;
         guardianRelationship?: string;
         guardianEmail?: string;
+        guardianPhone?: string;
         allergies?: string[];
         medications?: string[];
       }>;
@@ -858,6 +897,7 @@ export const portalApi = {
         responsibleName?: string;
         guardianRelationship?: string;
         guardianEmail?: string;
+        guardianPhone?: string;
         allergies?: string[];
         medications?: string[];
       }>;
@@ -1341,6 +1381,24 @@ export const portalApi = {
     return apiRequest<{ ok: boolean }>(
       '/api/guardian/notifications/read-all',
       { method: 'POST' },
+      token
+    );
+  },
+
+  resetDatabase(
+    token: string,
+    payload: {
+      scope: DatabaseResetScope;
+      confirmationText: string;
+      currentPassword: string;
+    }
+  ): Promise<DatabaseResetResponse> {
+    return apiRequest<DatabaseResetResponse>(
+      '/api/admin/database/reset',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      },
       token
     );
   }

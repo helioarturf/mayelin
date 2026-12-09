@@ -47,6 +47,7 @@ import {
   normalizeGuardianRelationship,
   parseExcelOrCsvUpload
 } from './excelImport.ts';
+import { sortClassroomsByTypeAndName } from '../src/utils/classroomSort.ts';
 
 function normalizeRoleInput(role?: string): PortalRole {
   if (role === 'admin') return 'admin';
@@ -86,10 +87,15 @@ function sendDbError(res: Response, error: unknown, fallback: string): void {
 }
 
 const GUARDIAN_REL_CONFIG_KEY = 'guardian_relationships_map';
+const GUARDIAN_PHONE_CONFIG_KEY = 'guardian_phones_map';
 
 interface GuardianRelationshipStore {
   students: Record<string, string>;
   users: Record<string, string>;
+}
+
+interface GuardianPhoneStore {
+  students: Record<string, string>;
 }
 
 const inMemoryRelMap: GuardianRelationshipStore = {
@@ -97,11 +103,19 @@ const inMemoryRelMap: GuardianRelationshipStore = {
   users: {}
 };
 
-function isMissingRelationshipColumnError(err: unknown): boolean {
+const inMemoryPhoneMap: GuardianPhoneStore = {
+  students: {}
+};
+
+function isMissingOptionalStudentColumnError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const code = String((err as { code?: unknown }).code ?? '');
   const msg = String((err as { message?: unknown }).message ?? '');
-  return code === '42703' || code === 'PGRST204' || /guardian_relationship/i.test(msg);
+  return (
+    code === '42703' ||
+    code === 'PGRST204' ||
+    /guardian_relationship|guardian_phone/i.test(msg)
+  );
 }
 
 function parseRelationshipFromTitle(title?: string | null): string | null {
@@ -114,6 +128,12 @@ function normalizeRelationshipInput(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const norm = normalizeGuardianRelationship(raw);
   return norm ? norm.slice(0, 60) : null;
+}
+
+function normalizePhoneInput(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/[\u0000-\u001F\u007F]/g, '').replace(/\s+/g, ' ').trim();
+  return cleaned ? cleaned.slice(0, 40) : null;
 }
 
 async function loadRelationshipStore(
@@ -144,6 +164,35 @@ async function loadRelationshipStore(
           if (typeof v === 'string' && v.trim()) {
             merged.users[k] = v.trim();
             inMemoryRelMap.users[k] = v.trim();
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore if portal_config is unavailable
+  }
+  return merged;
+}
+
+async function loadPhoneStore(
+  supabase: ReturnType<typeof getSupabaseClient>
+): Promise<GuardianPhoneStore> {
+  const merged: GuardianPhoneStore = {
+    students: { ...inMemoryPhoneMap.students }
+  };
+  try {
+    const { data, error } = await supabase
+      .from('portal_config')
+      .select('value')
+      .eq('key', GUARDIAN_PHONE_CONFIG_KEY)
+      .maybeSingle();
+    if (!error && data?.value && typeof data.value === 'object') {
+      const val = data.value as { students?: unknown };
+      if (val.students && typeof val.students === 'object') {
+        for (const [k, v] of Object.entries(val.students as Record<string, unknown>)) {
+          if (typeof v === 'string' && v.trim()) {
+            merged.students[k] = v.trim();
+            inMemoryPhoneMap.students[k] = v.trim();
           }
         }
       }
@@ -197,19 +246,58 @@ async function saveRelationshipEntries(
   }
 }
 
+async function saveStudentPhoneEntries(
+  supabase: ReturnType<typeof getSupabaseClient>,
+  updates: Record<string, string | null>
+): Promise<void> {
+  if (Object.keys(updates).length === 0) return;
+  const store = await loadPhoneStore(supabase);
+  for (const [id, phone] of Object.entries(updates)) {
+    if (phone) {
+      store.students[id] = phone;
+      inMemoryPhoneMap.students[id] = phone;
+    } else {
+      delete store.students[id];
+      delete inMemoryPhoneMap.students[id];
+    }
+  }
+  try {
+    await supabase.from('portal_config').upsert(
+      {
+        key: GUARDIAN_PHONE_CONFIG_KEY,
+        value: store
+      },
+      { onConflict: 'key' }
+    );
+  } catch {
+    // Keep memory store if portal_config upsert fails
+  }
+}
+
 function attachRelationshipsToStudents<T extends Record<string, unknown>>(
   students: T[],
-  store: GuardianRelationshipStore
-): Array<T & { guardian_relationship: string | null }> {
+  store: GuardianRelationshipStore,
+  phoneStore?: GuardianPhoneStore,
+  userPhoneById?: Map<string, string>
+): Array<T & { guardian_relationship: string | null; guardian_phone: string | null }> {
   return students.map((st) => {
     const id = String(st.id ?? '');
-    const existing =
+    const existingRel =
       typeof st.guardian_relationship === 'string' && st.guardian_relationship.trim()
         ? st.guardian_relationship.trim()
         : null;
+    const existingPhone =
+      typeof st.guardian_phone === 'string' && st.guardian_phone.trim()
+        ? st.guardian_phone.trim()
+        : null;
+    const guardianUserId = st.guardian_user_id ? String(st.guardian_user_id) : '';
+    const linkedPhone =
+      guardianUserId && userPhoneById ? userPhoneById.get(guardianUserId) ?? null : null;
     return {
       ...st,
-      guardian_relationship: existing ?? (id ? store.students[id] ?? null : null)
+      guardian_relationship: existingRel ?? (id ? store.students[id] ?? null : null),
+      guardian_phone:
+        existingPhone ?? (id && phoneStore ? phoneStore.students[id] ?? null : null) ?? linkedPhone
     };
   });
 }
@@ -786,17 +874,26 @@ export function createApiRouter(): Router {
         }
       }
 
-      const relStore = await loadRelationshipStore(supabase);
+      const [relStore, phoneStore] = await Promise.all([
+        loadRelationshipStore(supabase),
+        loadPhoneStore(supabase)
+      ]);
+      const userPhoneById = new Map<string, string>();
+      for (const u of staffRes.data ?? []) {
+        if (u.id && typeof u.phone === 'string' && u.phone.trim()) {
+          userPhoneById.set(String(u.id), u.phone.trim());
+        }
+      }
 
       res.json({
-        classrooms: classesRes.data ?? [],
+        classrooms: sortClassroomsByTypeAndName(classesRes.data ?? []),
         financialRecords: financeRes.data ?? [],
         expenses: expensesData,
         expensesSchemaReady,
         staffList: attachRelationshipsToUsers(staffRes.data ?? [], relStore),
         announcements: (announcementsRes.data ?? []).map((a) => stripAnnouncementAttachmentData(a)),
         appointments: appointmentsRes.data ?? [],
-        students: attachRelationshipsToStudents(studentsRes.data ?? [], relStore),
+        students: attachRelationshipsToStudents(studentsRes.data ?? [], relStore, phoneStore, userPhoneById),
         pickupAuthorizations: pickupsRes.data ?? []
       });
     } catch (error) {
@@ -847,6 +944,130 @@ export function createApiRouter(): Router {
       sendDbError(res, error, 'Erro ao criar turma.');
     }
   });
+
+  router.delete(
+    '/admin/classrooms/:id',
+    requireAuth,
+    requireRole(['admin']),
+    requireDirectionScope(['geral', 'pedagogica']),
+    async (req: AuthRequest, res) => {
+      const { id } = req.params;
+      const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      if (typeof id !== 'string' || !uuidRe.test(id)) {
+        res.status(400).json({ error: 'Identificador de turma inválido.' });
+        return;
+      }
+
+      const rawTargetId =
+        typeof req.body?.targetClassroomId === 'string'
+          ? req.body.targetClassroomId.trim()
+          : typeof req.query.targetClassroomId === 'string'
+          ? req.query.targetClassroomId.trim()
+          : '';
+
+      if (rawTargetId && (!uuidRe.test(rawTargetId) || rawTargetId === id)) {
+        res.status(400).json({ error: 'Turma de destino inválida para transferência dos alunos.' });
+        return;
+      }
+
+      try {
+        const supabase = getSupabaseClient();
+        const { data: classroom, error: classErr } = await supabase
+          .from('classrooms')
+          .select('*')
+          .eq('id', id)
+          .maybeSingle();
+
+        if (classErr) throw classErr;
+        if (!classroom) {
+          res.status(404).json({ error: 'Turma não encontrada.' });
+          return;
+        }
+
+        let targetClassroom: Record<string, unknown> | null = null;
+        if (rawTargetId) {
+          const { data: targetRow, error: targetErr } = await supabase
+            .from('classrooms')
+            .select('*')
+            .eq('id', rawTargetId)
+            .maybeSingle();
+          if (targetErr) throw targetErr;
+          if (!targetRow) {
+            res.status(404).json({ error: 'Turma de destino não encontrada.' });
+            return;
+          }
+          targetClassroom = targetRow;
+        }
+
+        const [byIdRes, byNameRes] = await Promise.all([
+          supabase.from('students').select('id').eq('classroom_id', id),
+          supabase.from('students').select('id').eq('classroom_name', classroom.name)
+        ]);
+        if (byIdRes.error) throw byIdRes.error;
+        if (byNameRes.error) throw byNameRes.error;
+
+        const affectedStudentIds = Array.from(
+          new Set([
+            ...(byIdRes.data ?? []).map((s) => String(s.id)),
+            ...(byNameRes.data ?? []).map((s) => String(s.id))
+          ])
+        );
+
+        let updatedTargetClassroom: Record<string, unknown> | null = null;
+        if (affectedStudentIds.length > 0) {
+          if (targetClassroom) {
+            const { error: moveErr } = await supabase
+              .from('students')
+              .update({
+                classroom_id: String(targetClassroom.id),
+                classroom_name: String(targetClassroom.name),
+                cycle: String(targetClassroom.cycle),
+                teacher_name: String(targetClassroom.lead_teacher)
+              })
+              .in('id', affectedStudentIds);
+            if (moveErr) throw moveErr;
+
+            const { count: newEnrolledCount, error: countErr } = await supabase
+              .from('students')
+              .select('id', { count: 'exact', head: true })
+              .eq('classroom_name', String(targetClassroom.name));
+            if (countErr) throw countErr;
+
+            const { data: refreshedTarget, error: updTargetErr } = await supabase
+              .from('classrooms')
+              .update({ enrolled: newEnrolledCount ?? affectedStudentIds.length })
+              .eq('id', String(targetClassroom.id))
+              .select('*')
+              .single();
+            if (updTargetErr) throw updTargetErr;
+            updatedTargetClassroom = refreshedTarget;
+          } else {
+            const { error: unassignErr } = await supabase
+              .from('students')
+              .update({
+                classroom_id: null,
+                classroom_name: 'A definir'
+              })
+              .in('id', affectedStudentIds);
+            if (unassignErr) throw unassignErr;
+          }
+        }
+
+        const { error: delErr } = await supabase.from('classrooms').delete().eq('id', id);
+        if (delErr) throw delErr;
+
+        res.json({
+          ok: true,
+          deletedId: id,
+          deletedName: classroom.name,
+          reassignedCount: affectedStudentIds.length,
+          targetClassroom: updatedTargetClassroom ?? targetClassroom
+        });
+      } catch (error) {
+        sendDbError(res, error, 'Erro ao eliminar turma.');
+      }
+    }
+  );
 
   function resolveStaffRoleMetadata(accessRole: unknown, rawName: string, guardianRelationship?: unknown) {
     const isEducadora = accessRole === 'Educadora (Tia)' || accessRole === 'educador';
@@ -1022,7 +1243,7 @@ export function createApiRouter(): Router {
         .select(selectCols)
         .single();
 
-      if (error && isMissingRelationshipColumnError(error)) {
+      if (error && isMissingOptionalStudentColumnError(error)) {
         const retry = await supabase
           .from('portal_users')
           .insert(baseInsertPayload)
@@ -1178,7 +1399,7 @@ export function createApiRouter(): Router {
         .select(selectCols)
         .maybeSingle();
 
-      if (error && isMissingRelationshipColumnError(error)) {
+      if (error && isMissingOptionalStudentColumnError(error)) {
         const retry = await supabase
           .from('portal_users')
           .update(baseUpdates)
@@ -1248,6 +1469,7 @@ export function createApiRouter(): Router {
       responsibleName,
       guardianRelationship,
       guardianEmail,
+      guardianPhone,
       allergies,
       medications
     } = req.body ?? {};
@@ -1261,6 +1483,7 @@ export function createApiRouter(): Router {
     const finalClassroomName = isRealClassroom ? rawClassroom : 'A definir';
     const finalAge = typeof age === 'string' && age.trim() ? age.trim().slice(0, 60) : 'Não informada';
     const finalRelationship = normalizeRelationshipInput(guardianRelationship);
+    const requestedPhone = normalizePhoneInput(guardianPhone);
     const cleanGuardianEmail = typeof guardianEmail === 'string' ? guardianEmail.trim().toLowerCase() : '';
     if (cleanGuardianEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanGuardianEmail)) {
       res.status(400).json({ error: 'O e-mail do encarregado tem formato inválido.' });
@@ -1282,7 +1505,7 @@ export function createApiRouter(): Router {
           : Promise.resolve({ data: null, error: null }),
         supabase.from('students').select('id', { count: 'exact', head: true }),
         cleanGuardianEmail
-          ? supabase.from('portal_users').select('id').eq('email', cleanGuardianEmail).maybeSingle()
+          ? supabase.from('portal_users').select('id, phone').eq('email', cleanGuardianEmail).maybeSingle()
           : Promise.resolve({ data: null, error: null })
       ]);
 
@@ -1293,6 +1516,11 @@ export function createApiRouter(): Router {
         : isRealClassroom
         ? 'Tia Clara Marques'
         : 'A definir';
+      const effectivePhone =
+        requestedPhone ??
+        (typeof guardianRes.data?.phone === 'string' && guardianRes.data.phone.trim()
+          ? guardianRes.data.phone.trim()
+          : null);
 
       const baseStudentInsert = {
         student_number: nextNumber,
@@ -1314,12 +1542,13 @@ export function createApiRouter(): Router {
         .from('students')
         .insert({
           ...baseStudentInsert,
-          guardian_relationship: finalRelationship
+          guardian_relationship: finalRelationship,
+          guardian_phone: effectivePhone
         })
         .select('*')
         .single();
 
-      if (error && isMissingRelationshipColumnError(error)) {
+      if (error && isMissingOptionalStudentColumnError(error)) {
         const retry = await supabase
           .from('students')
           .insert(baseStudentInsert)
@@ -1336,6 +1565,15 @@ export function createApiRouter(): Router {
           students: { [String(data.id)]: finalRelationship }
         });
       }
+      if (data?.id && effectivePhone) {
+        await saveStudentPhoneEntries(supabase, { [String(data.id)]: effectivePhone });
+      }
+      if (guardianRes.data?.id && requestedPhone && !guardianRes.data.phone) {
+        await supabase
+          .from('portal_users')
+          .update({ phone: requestedPhone })
+          .eq('id', guardianRes.data.id);
+      }
 
       if (cls?.id) {
         await supabase
@@ -1347,7 +1585,8 @@ export function createApiRouter(): Router {
       res.status(201).json({
         student: {
           ...data,
-          guardian_relationship: finalRelationship
+          guardian_relationship: finalRelationship,
+          guardian_phone: effectivePhone
         }
       });
     } catch (error) {
@@ -1364,6 +1603,7 @@ export function createApiRouter(): Router {
       responsibleName,
       guardianRelationship,
       guardianEmail,
+      guardianPhone,
       allergies,
       medications
     } = req.body ?? {};
@@ -1384,6 +1624,8 @@ export function createApiRouter(): Router {
     const finalClassroomName = isRealClassroom ? rawClassroom : 'A definir';
     const finalAge = typeof age === 'string' && age.trim() ? age.trim().slice(0, 60) : 'Não informada';
     const finalRelationship = normalizeRelationshipInput(guardianRelationship);
+    const hasPhoneField = Object.prototype.hasOwnProperty.call(req.body ?? {}, 'guardianPhone');
+    const requestedPhone = normalizePhoneInput(guardianPhone);
     const derivedResponsible = cleanGuardianEmail ? deriveNameFromEmailAddress(cleanGuardianEmail) : '';
     const finalResponsible = (
       typeof responsibleName === 'string' && responsibleName.trim()
@@ -1405,7 +1647,7 @@ export function createApiRouter(): Router {
         return;
       }
 
-      const [classroomRes, guardianRes] = await Promise.all([
+      const [classroomRes, guardianRes, phoneStore] = await Promise.all([
         isRealClassroom
           ? supabase
               .from('classrooms')
@@ -1414,8 +1656,11 @@ export function createApiRouter(): Router {
               .maybeSingle()
           : Promise.resolve({ data: null, error: null }),
         cleanGuardianEmail
-          ? supabase.from('portal_users').select('id').eq('email', cleanGuardianEmail).maybeSingle()
-          : Promise.resolve({ data: null, error: null })
+          ? supabase.from('portal_users').select('id, phone').eq('email', cleanGuardianEmail).maybeSingle()
+          : existingStudent.guardian_user_id
+          ? supabase.from('portal_users').select('id, phone').eq('id', existingStudent.guardian_user_id).maybeSingle()
+          : Promise.resolve({ data: null, error: null }),
+        loadPhoneStore(supabase)
       ]);
 
       const targetCls = classroomRes.data;
@@ -1426,6 +1671,18 @@ export function createApiRouter(): Router {
           ? existingStudent.teacher_name
           : 'Tia Clara Marques'
         : 'A definir';
+
+      const existingPhoneFallback =
+        (typeof existingStudent.guardian_phone === 'string' && existingStudent.guardian_phone.trim()
+          ? existingStudent.guardian_phone.trim()
+          : null) ??
+        phoneStore.students[String(existingStudent.id)] ??
+        (typeof guardianRes.data?.phone === 'string' && guardianRes.data.phone.trim()
+          ? guardianRes.data.phone.trim()
+          : null);
+      const effectivePhone = hasPhoneField
+        ? requestedPhone
+        : existingPhoneFallback;
 
       const baseUpdates: Record<string, unknown> = {
         name: name.trim().slice(0, 140),
@@ -1451,13 +1708,14 @@ export function createApiRouter(): Router {
         .from('students')
         .update({
           ...baseUpdates,
-          guardian_relationship: finalRelationship
+          guardian_relationship: finalRelationship,
+          guardian_phone: effectivePhone
         })
         .eq('id', id)
         .select('*')
         .maybeSingle();
 
-      if (error && isMissingRelationshipColumnError(error)) {
+      if (error && isMissingOptionalStudentColumnError(error)) {
         const retry = await supabase
           .from('students')
           .update(baseUpdates)
@@ -1477,6 +1735,15 @@ export function createApiRouter(): Router {
       await saveRelationshipEntries(supabase, {
         students: { [String(data.id)]: finalRelationship }
       });
+      if (hasPhoneField || effectivePhone) {
+        await saveStudentPhoneEntries(supabase, { [String(data.id)]: effectivePhone });
+      }
+      if (guardianRes.data?.id && requestedPhone && !guardianRes.data.phone) {
+        await supabase
+          .from('portal_users')
+          .update({ phone: requestedPhone })
+          .eq('id', guardianRes.data.id);
+      }
 
       const oldClassId = existingStudent.classroom_id ? String(existingStudent.classroom_id) : null;
       const newClassId = targetCls?.id ? String(targetCls.id) : null;
@@ -1505,7 +1772,8 @@ export function createApiRouter(): Router {
       res.json({
         student: {
           ...data,
-          guardian_relationship: finalRelationship
+          guardian_relationship: finalRelationship,
+          guardian_phone: effectivePhone
         }
       });
     } catch (error) {
@@ -1568,7 +1836,7 @@ export function createApiRouter(): Router {
               .maybeSingle()
           : Promise.resolve({ data: null, error: null }),
         supabase.from('students').select('id, name, classroom_name, student_number'),
-        supabase.from('portal_users').select('id, email, name, role')
+        supabase.from('portal_users').select('id, email, name, role, phone')
       ]);
 
       if (classroomRes.error) throw classroomRes.error;
@@ -1591,7 +1859,11 @@ export function createApiRouter(): Router {
 
       const emailToUserId = new Map<string, string>();
       const nameToGuardianUserId = new Map<string, string>();
+      const userPhoneById = new Map<string, string>();
       for (const u of usersRes.data ?? []) {
+        if (u.id && typeof u.phone === 'string' && u.phone.trim()) {
+          userPhoneById.set(String(u.id), u.phone.trim());
+        }
         if (typeof u.email === 'string' && u.id) {
           emailToUserId.set(u.email.trim().toLowerCase(), String(u.id));
         }
@@ -1612,6 +1884,7 @@ export function createApiRouter(): Router {
 
       const toInsert: Array<Record<string, unknown>> = [];
       const rowRelationships: Array<string | null> = [];
+      const rowPhones: Array<string | null> = [];
       let skippedCount = 0;
 
       for (const item of rawStudents) {
@@ -1622,6 +1895,7 @@ export function createApiRouter(): Router {
           responsibleName?: unknown;
           guardianRelationship?: unknown;
           guardianEmail?: unknown;
+          guardianPhone?: unknown;
           allergies?: unknown;
           medications?: unknown;
         };
@@ -1658,8 +1932,12 @@ export function createApiRouter(): Router {
           : respKey
           ? nameToGuardianUserId.get(respKey) ?? null
           : null;
+        const stPhone =
+          normalizePhoneInput(st.guardianPhone) ??
+          (guardianUserId ? userPhoneById.get(guardianUserId) ?? null : null);
 
         rowRelationships.push(rel);
+        rowPhones.push(stPhone);
         toInsert.push({
           student_number: nextStudentNumber,
           name: stName,
@@ -1672,6 +1950,7 @@ export function createApiRouter(): Router {
           guardian_user_id: guardianUserId,
           responsible_name: respName,
           guardian_relationship: rel,
+          guardian_phone: stPhone,
           teacher_name: teacherName,
           allergies: Array.isArray(st.allergies) ? st.allergies.map(String).filter(Boolean).slice(0, 15) : [],
           medications: Array.isArray(st.medications) ? st.medications.map(String).filter(Boolean).slice(0, 15) : []
@@ -1690,8 +1969,10 @@ export function createApiRouter(): Router {
         .insert(toInsert)
         .select('*');
 
-      if (insertError && isMissingRelationshipColumnError(insertError)) {
-        const sanitized = toInsert.map(({ guardian_relationship: _omitted, ...rest }) => rest);
+      if (insertError && isMissingOptionalStudentColumnError(insertError)) {
+        const sanitized = toInsert.map(
+          ({ guardian_relationship: _omittedRel, guardian_phone: _omittedPhone, ...rest }) => rest
+        );
         const retry = await supabase.from('students').insert(sanitized).select('*');
         insertedStudents = retry.data;
         insertError = retry.error;
@@ -1700,19 +1981,28 @@ export function createApiRouter(): Router {
       if (insertError) throw insertError;
 
       const relEntries: Record<string, string | null> = {};
+      const phoneEntries: Record<string, string | null> = {};
       const enrichedInserted = (insertedStudents ?? []).map((row, idx) => {
         const rel = rowRelationships[idx] ?? null;
+        const phone = rowPhones[idx] ?? null;
         if (row.id && rel) {
           relEntries[String(row.id)] = rel;
         }
+        if (row.id && phone) {
+          phoneEntries[String(row.id)] = phone;
+        }
         return {
           ...row,
-          guardian_relationship: rel
+          guardian_relationship: rel,
+          guardian_phone: phone
         };
       });
 
       if (Object.keys(relEntries).length > 0) {
         await saveRelationshipEntries(supabase, { students: relEntries });
+      }
+      if (Object.keys(phoneEntries).length > 0) {
+        await saveStudentPhoneEntries(supabase, phoneEntries);
       }
 
       const createdCount = enrichedInserted.length;
@@ -1930,7 +2220,7 @@ export function createApiRouter(): Router {
       const supabase = getSupabaseClient();
       const [classroomsRes, existingUsersRes, existingStudentsRes] = await Promise.all([
         supabase.from('classrooms').select('id, name, cycle, lead_teacher, enrolled'),
-        supabase.from('portal_users').select('id, email, name, role'),
+        supabase.from('portal_users').select('id, email, name, role, phone'),
         supabase.from('students').select('id, name, classroom_name, student_number')
       ]);
 
@@ -1940,7 +2230,11 @@ export function createApiRouter(): Router {
 
       const emailToUserId = new Map<string, string>();
       const nameToGuardianUserId = new Map<string, string>();
+      const userPhoneById = new Map<string, string>();
       for (const u of existingUsersRes.data ?? []) {
+        if (u.id && typeof u.phone === 'string' && u.phone.trim()) {
+          userPhoneById.set(String(u.id), u.phone.trim());
+        }
         if (typeof u.email === 'string' && u.id) {
           emailToUserId.set(u.email.trim().toLowerCase(), String(u.id));
         }
@@ -2042,7 +2336,7 @@ export function createApiRouter(): Router {
               .insert(chunk)
               .select(userSelectCols);
 
-            if (insertUsersError && isMissingRelationshipColumnError(insertUsersError)) {
+            if (insertUsersError && isMissingOptionalStudentColumnError(insertUsersError)) {
               const sanitized = chunk.map(({ guardian_relationship: _omitted, ...rest }) => rest);
               const retry = await supabase
                 .from('portal_users')
@@ -2057,6 +2351,9 @@ export function createApiRouter(): Router {
               const rel = guardianRels[i + idx] ?? null;
               if (u.id && rel) {
                 userRelUpdates[String(u.id)] = rel;
+              }
+              if (u.id && typeof u.phone === 'string' && u.phone.trim()) {
+                userPhoneById.set(String(u.id), u.phone.trim());
               }
               createdGuardians.push({
                 ...u,
@@ -2092,6 +2389,7 @@ export function createApiRouter(): Router {
 
       const toInsertStudents: Array<Record<string, unknown>> = [];
       const studentRels: Array<string | null> = [];
+      const studentPhones: Array<string | null> = [];
       const classroomAddedCount = new Map<string, number>();
       let skippedStudentsCount = 0;
 
@@ -2105,6 +2403,7 @@ export function createApiRouter(): Router {
           responsibleName?: unknown;
           guardianRelationship?: unknown;
           guardianEmail?: unknown;
+          guardianPhone?: unknown;
           allergies?: unknown;
           medications?: unknown;
         };
@@ -2154,6 +2453,9 @@ export function createApiRouter(): Router {
           : respKey
           ? nameToGuardianUserId.get(respKey) ?? null
           : null;
+        const stPhone =
+          normalizePhoneInput(st.guardianPhone) ??
+          (guardianUserId ? userPhoneById.get(guardianUserId) ?? null : null);
         const teacherName = matchedCls?.lead_teacher
           ? formatEducatorNameServer(matchedCls.lead_teacher)
           : resolvedClassName === 'A definir'
@@ -2161,6 +2463,7 @@ export function createApiRouter(): Router {
           : 'Tia Clara Marques';
 
         studentRels.push(stRel);
+        studentPhones.push(stPhone);
         toInsertStudents.push({
           student_number: nextStudentNumber,
           name: stName,
@@ -2173,6 +2476,7 @@ export function createApiRouter(): Router {
           guardian_user_id: guardianUserId,
           responsible_name: respName,
           guardian_relationship: stRel,
+          guardian_phone: stPhone,
           teacher_name: teacherName,
           allergies: Array.isArray(st.allergies) ? st.allergies.map(String).filter(Boolean).slice(0, 15) : [],
           medications: Array.isArray(st.medications) ? st.medications.map(String).filter(Boolean).slice(0, 15) : []
@@ -2185,6 +2489,7 @@ export function createApiRouter(): Router {
 
       const createdStudents: Array<Record<string, unknown>> = [];
       const studentRelUpdates: Record<string, string | null> = {};
+      const studentPhoneUpdates: Record<string, string | null> = {};
       if (toInsertStudents.length > 0) {
         for (let i = 0; i < toInsertStudents.length; i += 200) {
           const chunk = toInsertStudents.slice(i, i + 200);
@@ -2193,8 +2498,10 @@ export function createApiRouter(): Router {
             .insert(chunk)
             .select('*');
 
-          if (insertStudentsError && isMissingRelationshipColumnError(insertStudentsError)) {
-            const sanitized = chunk.map(({ guardian_relationship: _omitted, ...rest }) => rest);
+          if (insertStudentsError && isMissingOptionalStudentColumnError(insertStudentsError)) {
+            const sanitized = chunk.map(
+              ({ guardian_relationship: _omittedRel, guardian_phone: _omittedPhone, ...rest }) => rest
+            );
             const retry = await supabase.from('students').insert(sanitized).select('*');
             insertedStudents = retry.data;
             insertStudentsError = retry.error;
@@ -2203,12 +2510,17 @@ export function createApiRouter(): Router {
           if (insertStudentsError) throw insertStudentsError;
           (insertedStudents ?? []).forEach((stRow, idx) => {
             const rel = studentRels[i + idx] ?? null;
+            const phone = studentPhones[i + idx] ?? null;
             if (stRow.id && rel) {
               studentRelUpdates[String(stRow.id)] = rel;
             }
+            if (stRow.id && phone) {
+              studentPhoneUpdates[String(stRow.id)] = phone;
+            }
             createdStudents.push({
               ...stRow,
-              guardian_relationship: rel
+              guardian_relationship: rel,
+              guardian_phone: phone
             });
           });
         }
@@ -2229,6 +2541,9 @@ export function createApiRouter(): Router {
           users: userRelUpdates,
           students: studentRelUpdates
         });
+      }
+      if (Object.keys(studentPhoneUpdates).length > 0) {
+        await saveStudentPhoneEntries(supabase, studentPhoneUpdates);
       }
 
       res.status(201).json({
@@ -3949,11 +4264,20 @@ export function createApiRouter(): Router {
         const level = `${member.access_level || ''} ${member.department || ''}`.toLowerCase();
         return level.includes('pedagóg') || level.includes('pedagog') || level.includes('spo');
       });
-      const relStore = await loadRelationshipStore(supabase);
+      const [relStore, phoneStore] = await Promise.all([
+        loadRelationshipStore(supabase),
+        loadPhoneStore(supabase)
+      ]);
+      const userPhoneById = new Map<string, string>();
+      for (const u of staffRes.data ?? []) {
+        if (u.id && typeof u.phone === 'string' && u.phone.trim()) {
+          userPhoneById.set(String(u.id), u.phone.trim());
+        }
+      }
 
       res.json({
-        classrooms: classesRes.data ?? [],
-        students: attachRelationshipsToStudents(studentsRes.data ?? [], relStore),
+        classrooms: sortClassroomsByTypeAndName(classesRes.data ?? []),
+        students: attachRelationshipsToStudents(studentsRes.data ?? [], relStore, phoneStore, userPhoneById),
         educators: attachRelationshipsToUsers(pedagogicalTeam, relStore),
         attendanceRecords: attendanceRes.data ?? [],
         observations: obsRes.data ?? [],
@@ -3994,11 +4318,14 @@ export function createApiRouter(): Router {
         if (r.error) throw r.error;
       }
 
-      const relStore = await loadRelationshipStore(supabase);
+      const [relStore, phoneStore] = await Promise.all([
+        loadRelationshipStore(supabase),
+        loadPhoneStore(supabase)
+      ]);
 
       res.json({
-        classrooms: classesRes.data ?? [],
-        students: attachRelationshipsToStudents(studentsRes.data ?? [], relStore),
+        classrooms: sortClassroomsByTypeAndName(classesRes.data ?? []),
+        students: attachRelationshipsToStudents(studentsRes.data ?? [], relStore, phoneStore),
         attendanceRecords: attendanceRes.data ?? [],
         observations: obsRes.data ?? [],
         lessonPlans: lessonsRes.data ?? [],
@@ -4301,10 +4628,29 @@ export function createApiRouter(): Router {
         if (r.error) throw r.error;
       }
 
-      const relStore = await loadRelationshipStore(supabase);
+      const guardianIds = Array.from(
+        new Set(
+          (children ?? [])
+            .map((c) => (c.guardian_user_id ? String(c.guardian_user_id) : ''))
+            .filter(Boolean)
+        )
+      );
+      const [relStore, phoneStore, guardianPhonesRes] = await Promise.all([
+        loadRelationshipStore(supabase),
+        loadPhoneStore(supabase),
+        guardianIds.length > 0
+          ? supabase.from('portal_users').select('id, phone').in('id', guardianIds)
+          : Promise.resolve({ data: [], error: null })
+      ]);
+      const userPhoneById = new Map<string, string>();
+      for (const u of guardianPhonesRes.data ?? []) {
+        if (u.id && typeof u.phone === 'string' && u.phone.trim()) {
+          userPhoneById.set(String(u.id), u.phone.trim());
+        }
+      }
 
       res.json({
-        children: attachRelationshipsToStudents(children ?? [], relStore),
+        children: attachRelationshipsToStudents(children ?? [], relStore, phoneStore, userPhoneById),
         routineLogs: routineRes.data ?? [],
         observations: obsRes.data ?? [],
         financialRecords: financeRes.data ?? [],
@@ -4726,6 +5072,183 @@ export function createApiRouter(): Router {
       unsubscribe();
     });
   });
+
+  // ============================================================================
+  // ADMIN DATABASE RESET (DIRECÇÃO GERAL + VERIFICAÇÃO DE PALAVRA-PASSE)
+  // ============================================================================
+  router.post(
+    '/admin/database/reset',
+    requireAuth,
+    requireRole(['admin']),
+    requireDirectionScope(['geral']),
+    async (req: AuthRequest, res) => {
+      const { scope, confirmationText, currentPassword } = req.body ?? {};
+      const validScopes = new Set(['operational', 'all_except_self', 'full_wipe']);
+
+      if (typeof scope !== 'string' || !validScopes.has(scope)) {
+        res.status(400).json({ error: 'Âmbito de reset inválido. Escolha uma opção válida.' });
+        return;
+      }
+
+      if (typeof confirmationText !== 'string' || confirmationText.trim().toUpperCase() !== 'ZERAR') {
+        res.status(400).json({ error: 'Escreva exatamente ZERAR para confirmar a eliminação dos dados.' });
+        return;
+      }
+
+      if (typeof currentPassword !== 'string' || currentPassword.length === 0) {
+        res.status(400).json({ error: 'Indique a sua palavra-passe atual para confirmar esta operação.' });
+        return;
+      }
+
+      try {
+        const supabase = getSupabaseClient();
+        const { data: userRow, error: userErr } = await supabase
+          .from('portal_users')
+          .select('id, password_hash')
+          .eq('id', req.user!.id)
+          .maybeSingle();
+
+        if (userErr) throw userErr;
+        if (!userRow || !userRow.password_hash || !verifyPassword(currentPassword, userRow.password_hash)) {
+          res.status(401).json({ error: 'Palavra-passe atual incorreta. A base de dados não foi alterada.' });
+          return;
+        }
+
+        const isMissingTableErr = (err: unknown): boolean => {
+          const code = (err as { code?: string } | null)?.code;
+          return code === '42P01' || code === 'PGRST205';
+        };
+
+        const clearedTables: string[] = [];
+
+        const deleteAllById = async (tableName: string): Promise<void> => {
+          const { error } = await supabase.from(tableName).delete().not('id', 'is', null);
+          if (error) {
+            if (isMissingTableErr(error)) return;
+            throw error;
+          }
+          clearedTables.push(tableName);
+        };
+
+        // 1. Delete operational and student-linked tables in safe dependency order
+        const operationalTables = [
+          'portal_notifications',
+          'push_subscriptions',
+          'routine_logs',
+          'attendance_records',
+          'child_observations',
+          'pickup_authorizations',
+          'digital_consents',
+          'portal_messages',
+          'pedagogical_incidents',
+          'lesson_plans',
+          'financial_records',
+          'financial_expenses',
+          'announcements',
+          'visit_appointments',
+          'students'
+        ];
+
+        for (const tableName of operationalTables) {
+          await deleteAllById(tableName);
+        }
+
+        if (scope === 'operational') {
+          const { error: resetEnrolledErr } = await supabase
+            .from('classrooms')
+            .update({ enrolled: 0 })
+            .not('id', 'is', null);
+          if (resetEnrolledErr && !isMissingTableErr(resetEnrolledErr)) {
+            throw resetEnrolledErr;
+          }
+
+          inMemoryRelMap.students = {};
+          inMemoryPhoneMap.students = {};
+          const existingRelStore = await loadRelationshipStore(supabase);
+          const { error: upsertRelErr } = await supabase.from('portal_config').upsert(
+            {
+              key: GUARDIAN_REL_CONFIG_KEY,
+              value: {
+                students: {},
+                users: existingRelStore.users
+              }
+            },
+            { onConflict: 'key' }
+          );
+          if (upsertRelErr && !isMissingTableErr(upsertRelErr)) {
+            throw upsertRelErr;
+          }
+
+          const { error: delPhonesErr } = await supabase
+            .from('portal_config')
+            .delete()
+            .eq('key', GUARDIAN_PHONE_CONFIG_KEY);
+          if (delPhonesErr && !isMissingTableErr(delPhonesErr)) {
+            throw delPhonesErr;
+          }
+        } else if (scope === 'all_except_self') {
+          await deleteAllById('classrooms');
+
+          const { error: delUsersErr } = await supabase
+            .from('portal_users')
+            .delete()
+            .neq('id', req.user!.id);
+          if (delUsersErr) throw delUsersErr;
+          clearedTables.push('portal_users (exceto utilizador atual)');
+
+          const { error: delConfigErr } = await supabase
+            .from('portal_config')
+            .delete()
+            .in('key', [
+              GUARDIAN_REL_CONFIG_KEY,
+              GUARDIAN_PHONE_CONFIG_KEY,
+              DEFAULT_PORTAL_PASSWORD_CONFIG_KEY
+            ]);
+          if (delConfigErr && !isMissingTableErr(delConfigErr)) {
+            throw delConfigErr;
+          }
+          clearedTables.push('portal_config');
+
+          inMemoryRelMap.students = {};
+          inMemoryRelMap.users = {};
+          inMemoryPhoneMap.students = {};
+          cachedDefaultPortalPassword = null;
+        } else {
+          // full_wipe
+          await deleteAllById('classrooms');
+          await deleteAllById('portal_users');
+
+          const { error: delAllConfigErr } = await supabase
+            .from('portal_config')
+            .delete()
+            .not('key', 'is', null);
+          if (delAllConfigErr && !isMissingTableErr(delAllConfigErr)) {
+            throw delAllConfigErr;
+          }
+          clearedTables.push('portal_config');
+
+          inMemoryRelMap.students = {};
+          inMemoryRelMap.users = {};
+          inMemoryPhoneMap.students = {};
+          cachedDefaultPortalPassword = null;
+        }
+
+        const { count: remainingUsersCount } = await supabase
+          .from('portal_users')
+          .select('id', { count: 'exact', head: true });
+
+        res.json({
+          ok: true,
+          scope,
+          clearedTables,
+          remainingUsersCount: remainingUsersCount ?? 0,
+          requiresRelogin: scope === 'full_wipe'
+        });
+      } catch (error) {
+        sendDbError(res, error, 'Erro ao zerar o banco de dados no Supabase.');
+      }
+    }
+  );
 
   return router;
 }

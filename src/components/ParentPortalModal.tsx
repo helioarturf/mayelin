@@ -169,6 +169,7 @@ export default function ParentPortalModal({
             authToken={authToken}
             currentUser={currentUser}
             headerPortalTarget={headerExtrasEl}
+            onForceLogout={handleLogout}
           />
         )}
 

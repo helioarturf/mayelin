@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { DbClassroom, DbStudent, GUARDIAN_RELATIONSHIP_OPTIONS, portalApi } from '../lib/api';
 import { formatEducatorName } from '../utils/formatters';
+import { groupClassroomsByType, sortClassroomsByTypeAndName } from '../utils/classroomSort';
 
 interface BatchStudentDraftRow {
   key: string;
@@ -17,6 +18,7 @@ interface BatchStudentDraftRow {
   age: string;
   responsibleName: string;
   guardianRelationship: string;
+  guardianPhone: string;
   guardianEmail: string;
   allergies: string;
 }
@@ -42,9 +44,17 @@ function createEmptyRow(idx: number): BatchStudentDraftRow {
     age: '',
     responsibleName: '',
     guardianRelationship: '',
+    guardianPhone: '',
     guardianEmail: '',
     allergies: ''
   };
+}
+
+function looksLikePhone(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes('@') || /[a-zA-Z]/.test(trimmed)) return false;
+  const digits = trimmed.replace(/\D/g, '');
+  return digits.length >= 7 && digits.length <= 16;
 }
 
 function matchKnownRelationshipOption(raw: string): string {
@@ -88,23 +98,33 @@ export default function BatchEnrollByClassModal({
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const sortedClassrooms = useMemo(
+    () => sortClassroomsByTypeAndName(classrooms, 'type_alpha'),
+    [classrooms]
+  );
+
+  const groupedClassrooms = useMemo(
+    () => groupClassroomsByType(sortedClassrooms),
+    [sortedClassrooms]
+  );
+
   useEffect(() => {
     if (!open) return;
     setErrorMsg(null);
-    if (initialClassroomId && classrooms.some((c) => c.id === initialClassroomId)) {
+    if (initialClassroomId && sortedClassrooms.some((c) => c.id === initialClassroomId)) {
       setSelectedClassroomId(initialClassroomId);
-    } else if (classrooms.length > 0) {
+    } else if (sortedClassrooms.length > 0) {
       setSelectedClassroomId((prev) =>
-        prev && classrooms.some((c) => c.id === prev) ? prev : classrooms[0].id
+        prev && sortedClassrooms.some((c) => c.id === prev) ? prev : sortedClassrooms[0].id
       );
     } else {
       setSelectedClassroomId('');
     }
-  }, [open, initialClassroomId, classrooms]);
+  }, [open, initialClassroomId, sortedClassrooms]);
 
   const selectedClassroom = useMemo(
-    () => classrooms.find((c) => c.id === selectedClassroomId) || null,
-    [classrooms, selectedClassroomId]
+    () => sortedClassrooms.find((c) => c.id === selectedClassroomId) || null,
+    [sortedClassrooms, selectedClassroomId]
   );
 
   const readyRows = useMemo(
@@ -158,23 +178,35 @@ export default function BatchEnrollByClassModal({
         };
       }
       const parts = line.split(sep).map((p) => p.trim());
-      const part3 = parts[3] || '';
-      const part4 = parts[4] || '';
-      const part3IsEmail = part3.includes('@');
-      const part4IsEmail = part4.includes('@');
-      const matchedRel3 = !part3IsEmail ? matchKnownRelationshipOption(part3) : '';
+      if (parts.length === 2 && looksLikePhone(parts[1])) {
+        return {
+          ...createEmptyRow(idx),
+          name: parts[0] || '',
+          guardianPhone: parts[1]
+        };
+      }
 
       let guardianRelationship = '';
+      let guardianPhone = '';
       let guardianEmail = '';
-      let allergyParts: string[] = [];
+      const allergyParts: string[] = [];
 
-      if (matchedRel3 || (!part3IsEmail && part4IsEmail)) {
-        guardianRelationship = matchedRel3 || part3;
-        guardianEmail = part4;
-        allergyParts = parts.slice(5);
-      } else {
-        guardianEmail = part3;
-        allergyParts = parts.slice(4);
+      for (const part of parts.slice(3)) {
+        if (!part) continue;
+        if (!guardianEmail && part.includes('@')) {
+          guardianEmail = part;
+          continue;
+        }
+        const matchedRel = !guardianRelationship ? matchKnownRelationshipOption(part) : '';
+        if (matchedRel) {
+          guardianRelationship = matchedRel;
+          continue;
+        }
+        if (!guardianPhone && looksLikePhone(part)) {
+          guardianPhone = part;
+          continue;
+        }
+        allergyParts.push(part);
       }
 
       return {
@@ -183,6 +215,7 @@ export default function BatchEnrollByClassModal({
         age: parts[1] || '',
         responsibleName: parts[2] || '',
         guardianRelationship,
+        guardianPhone,
         guardianEmail,
         allergies: allergyParts.filter(Boolean).join(', ')
       };
@@ -195,6 +228,7 @@ export default function BatchEnrollByClassModal({
           r.age.trim() ||
           r.responsibleName.trim() ||
           r.guardianRelationship.trim() ||
+          r.guardianPhone.trim() ||
           r.guardianEmail.trim() ||
           r.allergies.trim()
       );
@@ -231,6 +265,7 @@ export default function BatchEnrollByClassModal({
           age: r.age.trim() || undefined,
           responsibleName: r.responsibleName.trim() || undefined,
           guardianRelationship: r.guardianRelationship.trim() || undefined,
+          guardianPhone: r.guardianPhone.trim() || undefined,
           guardianEmail: r.guardianEmail.trim() || undefined,
           allergies: r.allergies
             .split(',')
@@ -308,10 +343,14 @@ export default function BatchEnrollByClassModal({
                   className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-white font-semibold text-[#211a14]"
                 >
                   <option value="">A definir (sem turma atribuída)</option>
-                  {classrooms.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name} — {c.enrolled}/{c.capacity} crianças
-                    </option>
+                  {groupedClassrooms.map((group) => (
+                    <optgroup key={group.label} label={group.label}>
+                      {group.items.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name} — {c.enrolled}/{c.capacity} crianças
+                        </option>
+                      ))}
+                    </optgroup>
                   ))}
                 </select>
               </div>
@@ -377,12 +416,12 @@ export default function BatchEnrollByClassModal({
                     rows={3}
                     value={quickListText}
                     onChange={(e) => setQuickListText(e.target.value)}
-                    placeholder={`Cole uma lista (apenas nomes ou separado por ";"):\nLucas Fernandes\nInês Baptista ; 2 anos ; Mateus Baptista ; Pai ; mateus@exemplo.ao ; Lactose`}
+                    placeholder={`Cole uma lista (apenas nomes ou separado por ";"):\nLucas Fernandes\nInês Baptista ; 2 anos ; Mateus Baptista ; Pai ; +244 923 456 789 ; mateus@exemplo.ao ; Lactose`}
                     className="w-full p-2.5 rounded-xl border border-[#eee0d6] text-xs font-mono focus:outline-none focus:border-[#fd9924]"
                   />
                   <div className="flex items-center justify-between gap-2 flex-wrap">
                     <span className="text-[10px] text-[#8c6b6d]">
-                      Formato opcional: Nome ; Idade ; Encarregado ; Relação ; E-mail ; Alergias
+                      Formato opcional: Nome ; Idade ; Encarregado ; Relação ; Telefone ; E-mail ; Alergias
                     </span>
                     <button
                       type="button"
@@ -439,6 +478,7 @@ export default function BatchEnrollByClassModal({
                         <th className="p-2 min-w-[90px]">Idade</th>
                         <th className="p-2 min-w-[135px]">Encarregado</th>
                         <th className="p-2 min-w-[125px]">Relação</th>
+                        <th className="p-2 min-w-[135px]">Telefone Encarregado</th>
                         <th className="p-2 min-w-[150px]">E-mail Encarregado</th>
                         <th className="p-2 min-w-[115px]">Alergias</th>
                         <th className="p-2 w-8"></th>
@@ -489,6 +529,16 @@ export default function BatchEnrollByClassModal({
                                 </option>
                               ))}
                             </select>
+                          </td>
+                          <td className="p-1.5">
+                            <input
+                              type="tel"
+                              value={row.guardianPhone}
+                              onChange={(e) => updateRow(row.key, 'guardianPhone', e.target.value)}
+                              placeholder="+244 9xx..."
+                              aria-label={`Telefone do encarregado linha ${idx + 1}`}
+                              className="w-full p-1.5 rounded-lg border border-[#eee0d6] bg-white text-xs"
+                            />
                           </td>
                           <td className="p-1.5">
                             <input

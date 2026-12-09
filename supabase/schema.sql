@@ -54,6 +54,7 @@ create table if not exists public.students (
   guardian_user_id uuid references public.portal_users(id) on delete set null,
   responsible_name text not null,
   guardian_relationship text,
+  guardian_phone text,
   teacher_name text not null,
   allergies text[] not null default '{}',
   medications text[] not null default '{}',
@@ -405,8 +406,9 @@ create table if not exists public.portal_config (
 alter table public.portal_config enable row level security;
 
 -- ============================================================================
--- Migração incremental para tipo de relação do encarregado
+-- Migração incremental para tipo de relação e telefone do encarregado
 -- ============================================================================
 alter table public.students add column if not exists guardian_relationship text;
+alter table public.students add column if not exists guardian_phone text;
 alter table public.portal_users add column if not exists guardian_relationship text;
 

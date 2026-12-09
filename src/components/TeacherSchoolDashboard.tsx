@@ -21,6 +21,7 @@ import {
   Download
 } from 'lucide-react';
 import { formatEducatorName } from '../utils/formatters';
+import { getClassroomTypeInfo, sortClassroomsByTypeAndName } from '../utils/classroomSort';
 import {
   AuthUser,
   DbAttendanceRecord,
@@ -118,7 +119,8 @@ export default function TeacherSchoolDashboard({
       setLoadError(null);
       try {
         const data = await portalApi.getEducatorWorkspace(authToken, classroomFilter || undefined);
-        setClassrooms(data.classrooms);
+        const sortedClasses = sortClassroomsByTypeAndName(data.classrooms, 'type_alpha');
+        setClassrooms(sortedClasses);
         setStudents(data.students);
         setAttendanceRecords(data.attendanceRecords);
         setObservationsList(data.observations);
@@ -127,7 +129,7 @@ export default function TeacherSchoolDashboard({
 
         const resolvedClass =
           classroomFilter ||
-          (data.classrooms.length > 0 ? data.classrooms[0].name : '');
+          (sortedClasses.length > 0 ? sortedClasses[0].name : '');
         if (!classroomFilter && resolvedClass) {
           setActiveClass(resolvedClass);
         }
@@ -368,6 +370,7 @@ export default function TeacherSchoolDashboard({
               <button
                 key={cls.id}
                 type="button"
+                title={`${getClassroomTypeInfo(cls.cycle).label} · ${cls.cycle}`}
                 onClick={() => setActiveClass(cls.name)}
                 className={`px-2.5 py-1 text-[11px] font-bold rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                   activeClass === cls.name

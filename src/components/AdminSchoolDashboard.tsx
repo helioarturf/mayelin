@@ -44,7 +44,8 @@ import {
   Pencil,
   KeyRound,
   Copy,
-  Mail
+  Mail,
+  Phone
 } from 'lucide-react';
 import { formatEducatorName } from '../utils/formatters';
 import {
@@ -72,9 +73,16 @@ import {
   FactPlusStatusResponse,
   FactPlusValidationResponse,
   FactPlusVerifyReferenceResponse,
+  DatabaseResetScope,
   GUARDIAN_RELATIONSHIP_OPTIONS,
   portalApi
 } from '../lib/api';
+import {
+  ClassroomSortMode,
+  ClassroomTypeKey,
+  groupClassroomsByType,
+  sortClassroomsByTypeAndName
+} from '../utils/classroomSort';
 import BatchEnrollByClassModal from './BatchEnrollByClassModal';
 
 interface AdminSchoolDashboardProps {
@@ -82,6 +90,7 @@ interface AdminSchoolDashboardProps {
   currentUser: AuthUser;
   onClose?: () => void;
   headerPortalTarget?: HTMLElement | null;
+  onForceLogout?: () => void;
 }
 
 type AdminSection = 'overview' | 'classes' | 'finance' | 'hr' | 'comms' | 'settings';
@@ -123,10 +132,13 @@ export default function AdminSchoolDashboard({
   authToken,
   currentUser,
   onClose,
-  headerPortalTarget
+  headerPortalTarget,
+  onForceLogout
 }: AdminSchoolDashboardProps) {
   const [activeSection, setActiveSection] = useState<AdminSection>('overview');
   const [searchQuery, setSearchQuery] = useState('');
+  const [classTypeFilter, setClassTypeFilter] = useState<'todos' | ClassroomTypeKey>('todos');
+  const [classSortMode, setClassSortMode] = useState<ClassroomSortMode>('type_alpha');
   const [notificationOpen, setNotificationOpen] = useState(false);
 
   // Supabase Live Data States
@@ -164,6 +176,18 @@ export default function AdminSchoolDashboard({
   const [batchInvoiceModalOpen, setBatchInvoiceModalOpen] = useState(false);
   const [addExpenseModalOpen, setAddExpenseModalOpen] = useState(false);
   const [commsModalOpen, setCommsModalOpen] = useState(false);
+  const [deleteClassTarget, setDeleteClassTarget] = useState<DbClassroom | null>(null);
+  const [deleteClassStudentMode, setDeleteClassStudentMode] = useState<'unassign' | 'move'>('unassign');
+  const [deleteClassMoveTargetId, setDeleteClassMoveTargetId] = useState<string>('');
+  const [deletingClass, setDeletingClass] = useState(false);
+
+  // Database Reset State (Settings)
+  const [resetDbModalOpen, setResetDbModalOpen] = useState(false);
+  const [resetDbScope, setResetDbScope] = useState<DatabaseResetScope>('all_except_self');
+  const [resetDbPassword, setResetDbPassword] = useState('');
+  const [resetDbConfirmText, setResetDbConfirmText] = useState('');
+  const [resetDbError, setResetDbError] = useState<string | null>(null);
+  const [resettingDb, setResettingDb] = useState(false);
 
   // Finance Sub-tabs & Filters
   const [financeSubTab, setFinanceSubTab] = useState<'visao' | 'faturas' | 'historico' | 'despesas' | 'inadimplencia'>('visao');
@@ -237,6 +261,7 @@ export default function AdminSchoolDashboard({
   const [studentAge, setStudentAge] = useState('');
   const [studentResponsible, setStudentResponsible] = useState('');
   const [studentGuardianRelationship, setStudentGuardianRelationship] = useState('');
+  const [studentGuardianPhone, setStudentGuardianPhone] = useState('');
   const [studentGuardianEmail, setStudentGuardianEmail] = useState('');
   const [studentAllergies, setStudentAllergies] = useState('');
 
@@ -247,6 +272,7 @@ export default function AdminSchoolDashboard({
   const [editStudentAge, setEditStudentAge] = useState('');
   const [editStudentResponsible, setEditStudentResponsible] = useState('');
   const [editStudentGuardianRelationship, setEditStudentGuardianRelationship] = useState('');
+  const [editStudentGuardianPhone, setEditStudentGuardianPhone] = useState('');
   const [editStudentGuardianEmail, setEditStudentGuardianEmail] = useState('');
   const [editStudentAllergies, setEditStudentAllergies] = useState('');
 
@@ -262,6 +288,7 @@ export default function AdminSchoolDashboard({
   const [excelSelectedGuardianKeys, setExcelSelectedGuardianKeys] = useState<Set<string>>(new Set());
   const [excelClassroomOverrides, setExcelClassroomOverrides] = useState<Record<string, string>>({});
   const [excelStudentRelOverrides, setExcelStudentRelOverrides] = useState<Record<string, string>>({});
+  const [excelStudentPhoneOverrides, setExcelStudentPhoneOverrides] = useState<Record<string, string>>({});
   const [excelGuardianRelOverrides, setExcelGuardianRelOverrides] = useState<Record<string, string>>({});
   const [excelBulkTargetClassId, setExcelBulkTargetClassId] = useState<string>('');
   const [excelCreateGuardianAccounts, setExcelCreateGuardianAccounts] = useState(true);
@@ -270,6 +297,7 @@ export default function AdminSchoolDashboard({
   // Form: New Staff / Guardian Account
   const [newStaffName, setNewStaffName] = useState('');
   const [newStaffEmail, setNewStaffEmail] = useState('');
+  const [newStaffPhone, setNewStaffPhone] = useState('');
   const [newStaffPassword, setNewStaffPassword] = useState('');
   const [newStaffUseDefaultPassword, setNewStaffUseDefaultPassword] = useState(true);
   const [newStaffRequireChange, setNewStaffRequireChange] = useState(true);
@@ -359,7 +387,8 @@ export default function AdminSchoolDashboard({
         portalApi.getFactPlusStatus(authToken).catch(() => null),
         portalApi.getDefaultStaffPassword(authToken).catch(() => null)
       ]);
-      setClassesList(data.classrooms);
+      const sortedClasses = sortClassroomsByTypeAndName(data.classrooms, 'type_alpha');
+      setClassesList(sortedClasses);
       setStudentsList(data.students);
       setFinancialRecords(data.financialRecords);
       setExpensesList(data.expenses ?? []);
@@ -376,8 +405,8 @@ export default function AdminSchoolDashboard({
         setDefaultPasswordLockedByEnv(Boolean(defaultPwdRes.lockedByEnv));
       }
 
-      if (data.classrooms.length > 0 && !studentClassroom) {
-        setStudentClassroom(data.classrooms[0].name);
+      if (sortedClasses.length > 0 && !studentClassroom) {
+        setStudentClassroom(sortedClasses[0].name);
       }
     } catch (err) {
       setLoadError(
@@ -435,17 +464,33 @@ export default function AdminSchoolDashboard({
     };
   }, [studentsList, classesList, staffList, financialRecords, expensesList, pickupAuthorizations, appointmentsList]);
 
-  // Search Filters
+  const groupedAllClassrooms = useMemo(
+    () => groupClassroomsByType(classesList),
+    [classesList]
+  );
+
+  // Search & Type Filters + Canonical Classroom Ordering
   const filteredClasses = useMemo(() => {
-    if (!searchQuery.trim()) return classesList;
-    const q = searchQuery.toLowerCase();
-    return classesList.filter(
-      (c) =>
+    const q = searchQuery.trim().toLowerCase();
+    const list = classesList.filter((c) => {
+      if (classTypeFilter !== 'todos') {
+        const groupMatch = groupedAllClassrooms.find((g) => g.key === classTypeFilter);
+        if (!groupMatch || !groupMatch.items.some((item) => item.id === c.id)) return false;
+      }
+      if (!q) return true;
+      return (
         c.name.toLowerCase().includes(q) ||
         c.lead_teacher.toLowerCase().includes(q) ||
         c.cycle.toLowerCase().includes(q)
-    );
-  }, [classesList, searchQuery]);
+      );
+    });
+    return sortClassroomsByTypeAndName(list, classSortMode);
+  }, [classesList, groupedAllClassrooms, classTypeFilter, classSortMode, searchQuery]);
+
+  const groupedFilteredClasses = useMemo(
+    () => groupClassroomsByType(filteredClasses),
+    [filteredClasses]
+  );
 
   const filteredStudents = useMemo(() => {
     if (!searchQuery.trim()) return studentsList;
@@ -455,7 +500,8 @@ export default function AdminSchoolDashboard({
         s.name.toLowerCase().includes(q) ||
         s.classroom_name.toLowerCase().includes(q) ||
         s.responsible_name.toLowerCase().includes(q) ||
-        (s.guardian_relationship || '').toLowerCase().includes(q)
+        (s.guardian_relationship || '').toLowerCase().includes(q) ||
+        (s.guardian_phone || '').toLowerCase().includes(q)
     );
   }, [studentsList, searchQuery]);
 
@@ -705,7 +751,7 @@ export default function AdminSchoolDashboard({
         leadTeacher: classLeadTeacher.trim(),
         room: classRoom.trim() || 'Pavilhão Infantil'
       });
-      setClassesList((prev) => [...prev, classroom]);
+      setClassesList((prev) => sortClassroomsByTypeAndName([...prev, classroom], 'type_alpha'));
       if (!studentClassroom) setStudentClassroom(classroom.name);
       setClassName('');
       setClassLeadTeacher('');
@@ -716,6 +762,136 @@ export default function AdminSchoolDashboard({
       showToast(err instanceof Error ? err.message : 'Erro ao criar turma.');
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const openDeleteClassModal = (cls: DbClassroom) => {
+    const otherClasses = sortClassroomsByTypeAndName<DbClassroom>(
+      classesList.filter((c) => c.id !== cls.id),
+      'type_alpha'
+    );
+    setDeleteClassTarget(cls);
+    setDeleteClassStudentMode('unassign');
+    setDeleteClassMoveTargetId(otherClasses[0]?.id || '');
+  };
+
+  const handleDeleteClassroom = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!deleteClassTarget) return;
+
+    const enrolledStudentsCount = studentsList.filter(
+      (s) => s.classroom_id === deleteClassTarget.id || s.classroom_name === deleteClassTarget.name
+    ).length;
+
+    const targetClassroomId =
+      enrolledStudentsCount > 0 && deleteClassStudentMode === 'move' && deleteClassMoveTargetId
+        ? deleteClassMoveTargetId
+        : undefined;
+
+    setDeletingClass(true);
+    try {
+      const res = await portalApi.deleteClassroom(authToken, deleteClassTarget.id, {
+        targetClassroomId
+      });
+
+      setClassesList((prev) =>
+        sortClassroomsByTypeAndName(
+          prev
+            .filter((c) => c.id !== deleteClassTarget.id)
+            .map((c) => (res.targetClassroom && c.id === res.targetClassroom.id ? res.targetClassroom : c)),
+          'type_alpha'
+        )
+      );
+
+      setStudentsList((prev) =>
+        prev.map((s) => {
+          if (s.classroom_id !== deleteClassTarget.id && s.classroom_name !== deleteClassTarget.name) {
+            return s;
+          }
+          if (res.targetClassroom) {
+            return {
+              ...s,
+              classroom_id: res.targetClassroom.id,
+              classroom_name: res.targetClassroom.name,
+              cycle: res.targetClassroom.cycle,
+              teacher_name: res.targetClassroom.lead_teacher
+            };
+          }
+          return {
+            ...s,
+            classroom_id: null,
+            classroom_name: 'A definir'
+          };
+        })
+      );
+
+      if (studentClassroom === deleteClassTarget.name) {
+        setStudentClassroom('');
+      }
+      if (financeClassFilter === deleteClassTarget.name) {
+        setFinanceClassFilter('todas');
+      }
+
+      setDeleteClassTarget(null);
+      showToast(
+        res.reassignedCount > 0
+          ? res.targetClassroom
+            ? `Turma "${res.deletedName}" eliminada e ${res.reassignedCount} criança(s) transferida(s) para "${res.targetClassroom.name}".`
+            : `Turma "${res.deletedName}" eliminada e ${res.reassignedCount} criança(s) marcada(s) como "A definir".`
+          : `Turma "${res.deletedName}" eliminada com sucesso.`
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Erro ao eliminar turma.');
+    } finally {
+      setDeletingClass(false);
+    }
+  };
+
+  const handleResetDatabase = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setResetDbError(null);
+
+    if (resetDbConfirmText.trim().toUpperCase() !== 'ZERAR') {
+      setResetDbError('Escreva exatamente ZERAR para confirmar esta ação.');
+      return;
+    }
+    if (!resetDbPassword) {
+      setResetDbError('Indique a sua palavra-passe atual.');
+      return;
+    }
+
+    setResettingDb(true);
+    try {
+      const result = await portalApi.resetDatabase(authToken, {
+        scope: resetDbScope,
+        confirmationText: resetDbConfirmText.trim(),
+        currentPassword: resetDbPassword
+      });
+
+      setResetDbPassword('');
+      setResetDbConfirmText('');
+      setResetDbModalOpen(false);
+
+      if (result.requiresRelogin) {
+        if (onForceLogout) {
+          onForceLogout();
+        } else if (onClose) {
+          onClose();
+        }
+        return;
+      }
+
+      setStudentClassroom('');
+      await loadOverview();
+      showToast(
+        resetDbScope === 'operational'
+          ? 'Dados operacionais e matrículas zerados com sucesso!'
+          : 'Banco de dados zerado com sucesso (conta atual mantida)!'
+      );
+    } catch (err) {
+      setResetDbError(err instanceof Error ? err.message : 'Erro ao zerar a base de dados.');
+    } finally {
+      setResettingDb(false);
     }
   };
 
@@ -732,6 +908,7 @@ export default function AdminSchoolDashboard({
         age: studentAge.trim() || undefined,
         responsibleName: studentResponsible.trim() || undefined,
         guardianRelationship: studentGuardianRelationship.trim() || undefined,
+        guardianPhone: studentGuardianPhone.trim() || undefined,
         guardianEmail: studentGuardianEmail.trim() || undefined,
         allergies: studentAllergies
           .split(',')
@@ -746,6 +923,7 @@ export default function AdminSchoolDashboard({
       setStudentAge('');
       setStudentResponsible('');
       setStudentGuardianRelationship('');
+      setStudentGuardianPhone('');
       setStudentGuardianEmail('');
       setStudentAllergies('');
       setAddStudentModalOpen(false);
@@ -771,6 +949,7 @@ export default function AdminSchoolDashboard({
     setEditStudentAge(st.age === 'Não informada' ? '' : st.age);
     setEditStudentResponsible(st.responsible_name === 'A definir' ? '' : st.responsible_name);
     setEditStudentGuardianRelationship(st.guardian_relationship || linkedUser?.guardian_relationship || '');
+    setEditStudentGuardianPhone(st.guardian_phone || linkedUser?.phone || '');
     setEditStudentGuardianEmail(
       linkedUser && !linkedUser.email.endsWith('@pendente.local') ? linkedUser.email : ''
     );
@@ -788,6 +967,7 @@ export default function AdminSchoolDashboard({
         age: editStudentAge.trim() || 'Não informada',
         responsibleName: editStudentResponsible.trim() || 'A definir',
         guardianRelationship: editStudentGuardianRelationship.trim() || undefined,
+        guardianPhone: editStudentGuardianPhone.trim(),
         guardianEmail: editStudentGuardianEmail.trim() || undefined,
         allergies: editStudentAllergies
           .split(',')
@@ -873,6 +1053,7 @@ export default function AdminSchoolDashboard({
       setExcelSelectedGuardianKeys(defaultGuardianKeys);
       setExcelClassroomOverrides({});
       setExcelStudentRelOverrides({});
+      setExcelStudentPhoneOverrides({});
       setExcelGuardianRelOverrides({});
       setExcelPreviewTab(parsed.students.length > 0 ? 'students' : 'guardians');
     } catch (err) {
@@ -923,6 +1104,7 @@ export default function AdminSchoolDashboard({
           ? classesList.find((c) => c.id === overrideClassId)
           : undefined;
         const rel = (excelStudentRelOverrides[key] ?? st.guardianRelationship ?? '').trim();
+        const phone = (excelStudentPhoneOverrides[key] ?? st.guardianPhone ?? '').trim();
         return {
           name: st.name,
           age: st.age,
@@ -930,6 +1112,7 @@ export default function AdminSchoolDashboard({
           classroomName: overrideCls?.name ?? st.matchedClassroomName ?? st.classroomName,
           responsibleName: st.responsibleName,
           guardianRelationship: rel || undefined,
+          guardianPhone: phone || undefined,
           guardianEmail: st.guardianEmail || undefined,
           allergies: st.allergies,
           medications: st.medications
@@ -958,6 +1141,7 @@ export default function AdminSchoolDashboard({
       setExcelSelectedGuardianKeys(new Set());
       setExcelClassroomOverrides({});
       setExcelStudentRelOverrides({});
+      setExcelStudentPhoneOverrides({});
       setExcelGuardianRelOverrides({});
 
       const summaryParts: string[] = [];
@@ -1019,6 +1203,7 @@ export default function AdminSchoolDashboard({
       const { staff, temporaryPassword, missingEmail } = await portalApi.createStaff(authToken, {
         name: newStaffName.trim(),
         email: newStaffEmail.trim() || undefined,
+        phone: newStaffPhone.trim() || undefined,
         password: newStaffUseDefaultPassword ? undefined : newStaffPassword,
         useDefaultPassword: newStaffUseDefaultPassword,
         requirePasswordChange: newStaffUseDefaultPassword ? true : newStaffRequireChange,
@@ -1032,6 +1217,7 @@ export default function AdminSchoolDashboard({
       }
       setNewStaffName('');
       setNewStaffEmail('');
+      setNewStaffPhone('');
       setNewStaffPassword('');
       setNewStaffUseDefaultPassword(true);
       setNewStaffRequireChange(true);
@@ -2423,12 +2609,70 @@ export default function AdminSchoolDashboard({
                     </div>
                   </div>
 
+                  <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 bg-white p-3 rounded-2xl border border-[#eee0d6]">
+                    <div className="flex items-center gap-1.5 flex-wrap text-xs">
+                      {(
+                        [
+                          { id: 'todos', label: 'Todos os Tipos' },
+                          { id: 'bercario', label: 'Berçário' },
+                          { id: 'maternal', label: 'Maternal' },
+                          { id: 'jardim', label: 'Pré-Escolar & Jardim' }
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setClassTypeFilter(opt.id)}
+                          className={`px-3 py-1.5 rounded-xl font-bold transition-colors cursor-pointer ${
+                            classTypeFilter === opt.id
+                              ? 'bg-[#ed145b] text-white'
+                              : 'bg-[#fff8f5] text-[#5c3f42] hover:bg-[#faebe1]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="flex items-center gap-2 text-xs">
+                      <span className="text-[#8c6b6d] font-bold">Ordenação:</span>
+                      <button
+                        type="button"
+                        onClick={() => setClassSortMode('type_alpha')}
+                        className={`px-2.5 py-1 rounded-lg font-bold cursor-pointer transition-colors ${
+                          classSortMode === 'type_alpha'
+                            ? 'bg-pink-100 text-[#ed145b]'
+                            : 'bg-[#fff8f5] text-[#5c3f42] hover:bg-[#faebe1]'
+                        }`}
+                      >
+                        Tipo + A–Z
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setClassSortMode('alpha')}
+                        className={`px-2.5 py-1 rounded-lg font-bold cursor-pointer transition-colors ${
+                          classSortMode === 'alpha'
+                            ? 'bg-pink-100 text-[#ed145b]'
+                            : 'bg-[#fff8f5] text-[#5c3f42] hover:bg-[#faebe1]'
+                        }`}
+                      >
+                        Alfabética (A–Z)
+                      </button>
+                    </div>
+                  </div>
+
                   {/* Classes Table */}
                   <div className="bg-white rounded-2xl border border-[#eee0d6] overflow-hidden shadow-xs">
                     {filteredClasses.length === 0 ? (
                       <div className="p-8 text-center space-y-2 text-xs text-[#5c3f42]">
-                        <p className="font-bold text-sm text-[#211a14]">Nenhuma turma registada ainda.</p>
-                        <p>Crie a primeira turma da creche (ex: Berçário Ninho de Afeto, Maternal I, Jardim) para matricular crianças.</p>
+                        <p className="font-bold text-sm text-[#211a14]">
+                          {classesList.length === 0
+                            ? 'Nenhuma turma registada ainda.'
+                            : 'Nenhuma turma corresponde aos filtros atuais.'}
+                        </p>
+                        {classesList.length === 0 && (
+                          <p>Crie a primeira turma da creche (ex: Berçário Ninho de Afeto, Maternal I, Jardim) para matricular crianças.</p>
+                        )}
                       </div>
                     ) : (
                       <div className="overflow-x-auto">
@@ -2443,52 +2687,139 @@ export default function AdminSchoolDashboard({
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-[#eee0d6]">
-                            {filteredClasses.map((item) => (
-                              <tr key={item.id} className="hover:bg-[#fff1e7]/70 transition-colors">
-                                <td className="p-3.5">
-                                  <p className="font-bold text-[#211a14]">{item.name}</p>
-                                  <span className="text-[10px] font-semibold text-[#5c3f42] block">
-                                    {item.cycle} • {item.room}
-                                  </span>
-                                </td>
-                                <td className="p-3.5">
-                                  <div className="flex items-center gap-2">
-                                    <span className={`font-bold ${item.enrolled >= item.capacity ? 'text-[#ed145b]' : 'text-[#211a14]'}`}>
-                                      {item.enrolled} / {item.capacity}
-                                    </span>
-                                    <span className="text-[10px] bg-[#faebe1] text-[#5c3f42] px-2 py-0.5 rounded-md font-semibold">
-                                      {item.ratio}
-                                    </span>
-                                  </div>
-                                  <span className="text-[10px] text-[#8c6b6d] block mt-0.5">{item.schedule}</span>
-                                </td>
-                                <td className="p-3.5">
-                                  <span className="font-bold text-[#211a14] block">{formatEducatorName(item.lead_teacher)}</span>
-                                </td>
-                                <td className="p-3.5">
-                                  <div className="flex flex-wrap gap-1 max-w-xs">
-                                    {(item.subjects || []).map((sub, idx) => (
-                                      <span key={idx} className="text-[10px] bg-pink-50 text-[#ed145b] px-1.5 py-0.5 rounded font-semibold">
-                                        {sub}
-                                      </span>
+                            {classSortMode === 'type_alpha'
+                              ? groupedFilteredClasses.map((group) => (
+                                  <React.Fragment key={group.label}>
+                                    <tr className="bg-[#fff8f5]/90">
+                                      <td colSpan={5} className="px-3.5 py-2">
+                                        <div className="flex items-center justify-between">
+                                          <span className="text-[11px] font-extrabold uppercase tracking-wider text-[#ed145b]">
+                                            {group.label}
+                                          </span>
+                                          <span className="text-[11px] font-bold text-[#8c6b6d]">
+                                            {group.items.length} turma{group.items.length === 1 ? '' : 's'} · A–Z
+                                          </span>
+                                        </div>
+                                      </td>
+                                    </tr>
+                                    {group.items.map((item) => (
+                                      <tr key={item.id} className="hover:bg-[#fff1e7]/70 transition-colors">
+                                        <td className="p-3.5">
+                                          <p className="font-bold text-[#211a14]">{item.name}</p>
+                                          <span className="text-[10px] font-semibold text-[#5c3f42] block">
+                                            {item.cycle} • {item.room}
+                                          </span>
+                                        </td>
+                                        <td className="p-3.5">
+                                          <div className="flex items-center gap-2">
+                                            <span className={`font-bold ${item.enrolled >= item.capacity ? 'text-[#ed145b]' : 'text-[#211a14]'}`}>
+                                              {item.enrolled} / {item.capacity}
+                                            </span>
+                                            <span className="text-[10px] bg-[#faebe1] text-[#5c3f42] px-2 py-0.5 rounded-md font-semibold">
+                                              {item.ratio}
+                                            </span>
+                                          </div>
+                                          <span className="text-[10px] text-[#8c6b6d] block mt-0.5">{item.schedule}</span>
+                                        </td>
+                                        <td className="p-3.5">
+                                          <span className="font-bold text-[#211a14] block">{formatEducatorName(item.lead_teacher)}</span>
+                                        </td>
+                                        <td className="p-3.5">
+                                          <div className="flex flex-wrap gap-1 max-w-xs">
+                                            {(item.subjects || []).map((sub, idx) => (
+                                              <span key={idx} className="text-[10px] bg-pink-50 text-[#ed145b] px-1.5 py-0.5 rounded font-semibold">
+                                                {sub}
+                                              </span>
+                                            ))}
+                                          </div>
+                                        </td>
+                                        <td className="p-3.5 text-right whitespace-nowrap">
+                                          <div className="inline-flex items-center justify-end gap-1.5">
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setBatchStudentInitialClassId(item.id);
+                                                setBatchStudentModalOpen(true);
+                                              }}
+                                              className="px-2.5 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                                            >
+                                              <Users className="w-3 h-3 text-[#fd9924]" />
+                                              <span>Matricular Alunos</span>
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => openDeleteClassModal(item)}
+                                              title={`Eliminar turma ${item.name}`}
+                                              aria-label={`Eliminar turma ${item.name}`}
+                                              className="px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                                            >
+                                              <Trash2 className="w-3 h-3" />
+                                              <span>Eliminar</span>
+                                            </button>
+                                          </div>
+                                        </td>
+                                      </tr>
                                     ))}
-                                  </div>
-                                </td>
-                                <td className="p-3.5 text-right whitespace-nowrap">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setBatchStudentInitialClassId(item.id);
-                                      setBatchStudentModalOpen(true);
-                                    }}
-                                    className="px-2.5 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
-                                  >
-                                    <Users className="w-3 h-3 text-[#fd9924]" />
-                                    <span>Matricular Alunos</span>
-                                  </button>
-                                </td>
-                              </tr>
-                            ))}
+                                  </React.Fragment>
+                                ))
+                              : filteredClasses.map((item) => (
+                                  <tr key={item.id} className="hover:bg-[#fff1e7]/70 transition-colors">
+                                    <td className="p-3.5">
+                                      <p className="font-bold text-[#211a14]">{item.name}</p>
+                                      <span className="text-[10px] font-semibold text-[#5c3f42] block">
+                                        {item.cycle} • {item.room}
+                                      </span>
+                                    </td>
+                                    <td className="p-3.5">
+                                      <div className="flex items-center gap-2">
+                                        <span className={`font-bold ${item.enrolled >= item.capacity ? 'text-[#ed145b]' : 'text-[#211a14]'}`}>
+                                          {item.enrolled} / {item.capacity}
+                                        </span>
+                                        <span className="text-[10px] bg-[#faebe1] text-[#5c3f42] px-2 py-0.5 rounded-md font-semibold">
+                                          {item.ratio}
+                                        </span>
+                                      </div>
+                                      <span className="text-[10px] text-[#8c6b6d] block mt-0.5">{item.schedule}</span>
+                                    </td>
+                                    <td className="p-3.5">
+                                      <span className="font-bold text-[#211a14] block">{formatEducatorName(item.lead_teacher)}</span>
+                                    </td>
+                                    <td className="p-3.5">
+                                      <div className="flex flex-wrap gap-1 max-w-xs">
+                                        {(item.subjects || []).map((sub, idx) => (
+                                          <span key={idx} className="text-[10px] bg-pink-50 text-[#ed145b] px-1.5 py-0.5 rounded font-semibold">
+                                            {sub}
+                                          </span>
+                                        ))}
+                                      </div>
+                                    </td>
+                                    <td className="p-3.5 text-right whitespace-nowrap">
+                                      <div className="inline-flex items-center justify-end gap-1.5">
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setBatchStudentInitialClassId(item.id);
+                                            setBatchStudentModalOpen(true);
+                                          }}
+                                          className="px-2.5 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                                        >
+                                          <Users className="w-3 h-3 text-[#fd9924]" />
+                                          <span>Matricular Alunos</span>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => openDeleteClassModal(item)}
+                                          title={`Eliminar turma ${item.name}`}
+                                          aria-label={`Eliminar turma ${item.name}`}
+                                          className="px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                                        >
+                                          <Trash2 className="w-3 h-3" />
+                                          <span>Eliminar</span>
+                                        </button>
+                                      </div>
+                                    </td>
+                                  </tr>
+                                ))}
                           </tbody>
                         </table>
                       </div>
@@ -2514,7 +2845,7 @@ export default function AdminSchoolDashboard({
                               <th className="p-3.5 w-14">Nº</th>
                               <th className="p-3.5">Criança & Idade</th>
                               <th className="p-3.5">Turma & Tia</th>
-                              <th className="p-3.5">Encarregado & Relação</th>
+                              <th className="p-3.5">Encarregado & Contacto</th>
                               <th className="p-3.5">Alergias / Cuidados</th>
                               <th className="p-3.5 text-right">Ações</th>
                             </tr>
@@ -2533,13 +2864,23 @@ export default function AdminSchoolDashboard({
                                 </td>
                                 <td className="p-3.5">
                                   <p className="text-[#5c3f42] font-semibold">{st.responsible_name}</p>
-                                  {st.guardian_relationship ? (
-                                    <span className="inline-block mt-0.5 px-2 py-0.5 rounded bg-amber-50 text-amber-900 border border-amber-200 font-bold text-[10px]">
-                                      {st.guardian_relationship}
-                                    </span>
-                                  ) : (
-                                    <span className="text-[10px] text-[#8c6b6d]">Relação a definir</span>
-                                  )}
+                                  <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                                    {st.guardian_relationship ? (
+                                      <span className="inline-block px-2 py-0.5 rounded bg-amber-50 text-amber-900 border border-amber-200 font-bold text-[10px]">
+                                        {st.guardian_relationship}
+                                      </span>
+                                    ) : (
+                                      <span className="text-[10px] text-[#8c6b6d]">Relação a definir</span>
+                                    )}
+                                    {st.guardian_phone ? (
+                                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold text-[10px]">
+                                        <Phone className="w-2.5 h-2.5" />
+                                        {st.guardian_phone}
+                                      </span>
+                                    ) : (
+                                      <span className="text-[10px] text-[#8c6b6d]">• Sem telefone</span>
+                                    )}
+                                  </div>
                                 </td>
                                 <td className="p-3.5">
                                   {st.allergies && st.allergies.length > 0 ? (
@@ -2953,10 +3294,14 @@ export default function AdminSchoolDashboard({
                             className="px-3 py-1.5 rounded-xl border border-[#eee0d6] bg-[#fff8f5] text-[#211a14] font-semibold"
                           >
                             <option value="todas">Todas as turmas</option>
-                            {classesList.map((c) => (
-                              <option key={c.id} value={c.name}>
-                                {c.name}
-                              </option>
+                            {groupedAllClassrooms.map((group) => (
+                              <optgroup key={group.label} label={group.label}>
+                                {group.items.map((c) => (
+                                  <option key={c.id} value={c.name}>
+                                    {c.name}
+                                  </option>
+                                ))}
+                              </optgroup>
                             ))}
                           </select>
                         </div>
@@ -3927,11 +4272,17 @@ export default function AdminSchoolDashboard({
                                   {staff.role === 'educador' ? formatEducatorName(staff.name) : staff.name}
                                 </p>
                                 {staff.email.endsWith('@pendente.local') ? (
-                                  <span className="text-[10px] text-amber-700 font-semibold">
+                                  <span className="text-[10px] text-amber-700 font-semibold block">
                                     Sem e-mail (cadastro incompleto)
                                   </span>
                                 ) : (
-                                  <span className="text-[10px] text-[#5c3f42]">{staff.email}</span>
+                                  <span className="text-[10px] text-[#5c3f42] block">{staff.email}</span>
+                                )}
+                                {staff.phone && (
+                                  <span className="inline-flex items-center gap-1 text-[10px] text-emerald-800 font-semibold mt-0.5">
+                                    <Phone className="w-2.5 h-2.5" />
+                                    {staff.phone}
+                                  </span>
                                 )}
                               </td>
                               <td className="p-3.5">
@@ -4208,6 +4559,50 @@ export default function AdminSchoolDashboard({
                       <p className="text-xs text-[#5c3f42] leading-relaxed">
                         Interface com contraste cromático elevado, foco visível de teclado e áreas tácteis confortáveis em todos os ecrãs.
                       </p>
+                    </div>
+                  </div>
+
+                  {/* Administração da Base de Dados · Zerar Dados */}
+                  <div className="bg-white p-5 rounded-2xl border border-rose-200 shadow-xs space-y-4">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="space-y-1">
+                        <h4 className="font-bold text-sm text-rose-900 flex items-center gap-2">
+                          <Trash2 className="w-4 h-4 text-rose-600" />
+                          <span>Administração do Banco de Dados · Zerar Dados</span>
+                        </h4>
+                        <p className="text-xs text-[#5c3f42] leading-relaxed">
+                          Reinicie os registos de teste ou limpe o ambiente para arrancar o ano letivo do zero. Requer confirmação com a sua palavra-passe atual e a palavra-chave <strong>ZERAR</strong>.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setResetDbScope('all_except_self');
+                          setResetDbPassword('');
+                          setResetDbConfirmText('');
+                          setResetDbError(null);
+                          setResetDbModalOpen(true);
+                        }}
+                        className="px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs flex items-center gap-2 shrink-0 cursor-pointer shadow-sm transition-colors"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                        <span>Zerar Banco de Dados</span>
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-[11px] text-[#5c3f42]">
+                      <div className="p-3 rounded-xl bg-[#fff8f5] border border-[#eee0d6]">
+                        <p className="font-bold text-[#211a14]">1. Apenas Dados Operacionais</p>
+                        <p className="mt-0.5">Remove crianças, faturas, despesas, chamadas, circulares e visitas; mantém as turmas e todas as contas de utilizadores.</p>
+                      </div>
+                      <div className="p-3 rounded-xl bg-rose-50/70 border border-rose-200">
+                        <p className="font-bold text-rose-950">2. Tudo Exceto a Conta Atual (Recomendado)</p>
+                        <p className="mt-0.5">Limpa crianças, turmas, faturas e todos os utilizadores, mantendo apenas a sua conta atual de Direcção Geral ativa.</p>
+                      </div>
+                      <div className="p-3 rounded-xl bg-stone-50 border border-stone-200">
+                        <p className="font-bold text-[#211a14]">3. Limpeza Total</p>
+                        <p className="mt-0.5">Apaga 100% de todas as tabelas, incluindo utilizadores, terminando a sessão e voltando à configuração inicial.</p>
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -4594,10 +4989,14 @@ export default function AdminSchoolDashboard({
                       className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-white"
                     >
                       <option value="">A definir</option>
-                      {classesList.map((c) => (
-                        <option key={c.id} value={c.name}>
-                          {c.name}
-                        </option>
+                      {groupedAllClassrooms.map((group) => (
+                        <optgroup key={group.label} label={group.label}>
+                          {group.items.map((c) => (
+                            <option key={c.id} value={c.name}>
+                              {c.name}
+                            </option>
+                          ))}
+                        </optgroup>
                       ))}
                     </select>
                   ) : (
@@ -4648,15 +5047,27 @@ export default function AdminSchoolDashboard({
                   </select>
                 </div>
               </div>
-              <div>
-                <label className="font-bold text-[#5c3f42] block mb-1">E-mail do Encarregado (para ligar ao Portal dos Pais)</label>
-                <input
-                  type="email"
-                  value={studentGuardianEmail}
-                  onChange={(e) => setStudentGuardianEmail(e.target.value)}
-                  placeholder="pais@exemplo.com"
-                  className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Telefone / WhatsApp Encarregado</label>
+                  <input
+                    type="tel"
+                    value={studentGuardianPhone}
+                    onChange={(e) => setStudentGuardianPhone(e.target.value)}
+                    placeholder="+244 9xx xxx xxx"
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
+                  />
+                </div>
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">E-mail do Encarregado (Opcional)</label>
+                  <input
+                    type="email"
+                    value={studentGuardianEmail}
+                    onChange={(e) => setStudentGuardianEmail(e.target.value)}
+                    placeholder="pais@exemplo.com"
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
+                  />
+                </div>
               </div>
               <div>
                 <label className="font-bold text-[#5c3f42] block mb-1">Alergias (separadas por vírgula, se houver)</label>
@@ -4722,10 +5133,14 @@ export default function AdminSchoolDashboard({
                     className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-white"
                   >
                     <option value="">A definir</option>
-                    {classesList.map((c) => (
-                      <option key={c.id} value={c.name}>
-                        {c.name}
-                      </option>
+                    {groupedAllClassrooms.map((group) => (
+                      <optgroup key={group.label} label={group.label}>
+                        {group.items.map((c) => (
+                          <option key={c.id} value={c.name}>
+                            {c.name}
+                          </option>
+                        ))}
+                      </optgroup>
                     ))}
                   </select>
                 </div>
@@ -4767,15 +5182,27 @@ export default function AdminSchoolDashboard({
                   </select>
                 </div>
               </div>
-              <div>
-                <label className="font-bold text-[#5c3f42] block mb-1">E-mail do Encarregado (Opcional)</label>
-                <input
-                  type="email"
-                  value={editStudentGuardianEmail}
-                  onChange={(e) => setEditStudentGuardianEmail(e.target.value)}
-                  placeholder="pais@exemplo.com"
-                  className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">Telefone / WhatsApp Encarregado</label>
+                  <input
+                    type="tel"
+                    value={editStudentGuardianPhone}
+                    onChange={(e) => setEditStudentGuardianPhone(e.target.value)}
+                    placeholder="+244 9xx xxx xxx"
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
+                  />
+                </div>
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">E-mail do Encarregado (Opcional)</label>
+                  <input
+                    type="email"
+                    value={editStudentGuardianEmail}
+                    onChange={(e) => setEditStudentGuardianEmail(e.target.value)}
+                    placeholder="pais@exemplo.com"
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6]"
+                  />
+                </div>
               </div>
               <div>
                 <label className="font-bold text-[#5c3f42] block mb-1">Alergias (separadas por vírgula)</label>
@@ -4878,14 +5305,16 @@ export default function AdminSchoolDashboard({
                 )}
               </div>
 
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <div>
-                  <label className="font-bold text-[#5c3f42] block mb-1">E-mail de Acesso (Opcional)</label>
+                  <label className="font-bold text-[#5c3f42] block mb-1">
+                    {newStaffRole === 'Pais' ? 'Telefone / WhatsApp (Opcional)' : 'Telefone (Opcional)'}
+                  </label>
                   <input
-                    type="email"
-                    value={newStaffEmail}
-                    onChange={(e) => setNewStaffEmail(e.target.value)}
-                    placeholder="Opcional — pode completar depois"
+                    type="tel"
+                    value={newStaffPhone}
+                    onChange={(e) => setNewStaffPhone(e.target.value)}
+                    placeholder="+244 9xx xxx xxx"
                     className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-[#fff8f5]"
                   />
                 </div>
@@ -4899,6 +5328,16 @@ export default function AdminSchoolDashboard({
                     className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-[#fff8f5]"
                   />
                 </div>
+              </div>
+              <div>
+                <label className="font-bold text-[#5c3f42] block mb-1">E-mail de Acesso (Opcional)</label>
+                <input
+                  type="email"
+                  value={newStaffEmail}
+                  onChange={(e) => setNewStaffEmail(e.target.value)}
+                  placeholder="Opcional — pode completar depois"
+                  className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-[#fff8f5]"
+                />
               </div>
 
               <div className="space-y-2">
@@ -5625,14 +6064,18 @@ export default function AdminSchoolDashboard({
                     className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-white"
                   >
                     <option value="todas">Todas as turmas ({studentsList.length} crianças)</option>
-                    {classesList.map((c) => {
-                      const count = studentsList.filter((s) => s.classroom_name === c.name).length;
-                      return (
-                        <option key={c.id} value={c.name}>
-                          {c.name} ({count} crianças)
-                        </option>
-                      );
-                    })}
+                    {groupedAllClassrooms.map((group) => (
+                      <optgroup key={group.label} label={group.label}>
+                        {group.items.map((c) => {
+                          const count = studentsList.filter((s) => s.classroom_name === c.name).length;
+                          return (
+                            <option key={c.id} value={c.name}>
+                              {c.name} ({count} crianças)
+                            </option>
+                          );
+                        })}
+                      </optgroup>
+                    ))}
                   </select>
                 </div>
                 <div>
@@ -6579,10 +7022,14 @@ export default function AdminSchoolDashboard({
                             onChange={(e) => setExcelBulkTargetClassId(e.target.value)}
                             className="p-1.5 rounded-lg border border-sky-200 bg-white font-semibold text-[#211a14]"
                           >
-                            {classesList.map((c) => (
-                              <option key={c.id} value={c.id}>
-                                {c.name}
-                              </option>
+                            {groupedAllClassrooms.map((group) => (
+                              <optgroup key={group.label} label={group.label}>
+                                {group.items.map((c) => (
+                                  <option key={c.id} value={c.id}>
+                                    {c.name}
+                                  </option>
+                                ))}
+                              </optgroup>
                             ))}
                           </select>
                           <button
@@ -6639,6 +7086,7 @@ export default function AdminSchoolDashboard({
                                   <th className="p-2.5">Linha & Criança</th>
                                   <th className="p-2.5">Turma</th>
                                   <th className="p-2.5">Encarregado & E-mail</th>
+                                  <th className="p-2.5">Telefone Encarregado</th>
                                   <th className="p-2.5">Relação</th>
                                   <th className="p-2.5">Alergias</th>
                                   <th className="p-2.5">Estado</th>
@@ -6651,6 +7099,7 @@ export default function AdminSchoolDashboard({
                                   const checked = !disabled && excelSelectedStudentKeys.has(key);
                                   const overrideClassId = excelClassroomOverrides[key] ?? st.matchedClassroomId ?? '';
                                   const studentRel = excelStudentRelOverrides[key] ?? st.guardianRelationship ?? '';
+                                  const studentPhone = excelStudentPhoneOverrides[key] ?? st.guardianPhone ?? '';
                                   return (
                                     <tr
                                       key={key}
@@ -6697,10 +7146,14 @@ export default function AdminSchoolDashboard({
                                                   : `${st.classroomName} (Nova / Texto)`}
                                               </option>
                                             )}
-                                            {classesList.map((c) => (
-                                              <option key={c.id} value={c.id}>
-                                                {c.name}
-                                              </option>
+                                            {groupedAllClassrooms.map((group) => (
+                                              <optgroup key={group.label} label={group.label}>
+                                                {group.items.map((c) => (
+                                                  <option key={c.id} value={c.id}>
+                                                    {c.name}
+                                                  </option>
+                                                ))}
+                                              </optgroup>
                                             ))}
                                           </select>
                                         ) : (
@@ -6711,8 +7164,26 @@ export default function AdminSchoolDashboard({
                                         <p className="font-semibold text-[#211a14]">{st.responsibleName || 'A definir'}</p>
                                         <span className="text-[10px] text-[#5c3f42] block">
                                           {st.guardianEmail || 'Sem e-mail'}
-                                          {st.guardianPhone ? ` • ${st.guardianPhone}` : ''}
                                         </span>
+                                      </td>
+                                      <td className="p-2.5">
+                                        {!disabled ? (
+                                          <input
+                                            type="tel"
+                                            value={studentPhone}
+                                            onChange={(e) =>
+                                              setExcelStudentPhoneOverrides((prev) => ({
+                                                ...prev,
+                                                [key]: e.target.value
+                                              }))
+                                            }
+                                            placeholder="+244 9xx..."
+                                            aria-label={`Telefone do encarregado linha ${st.rowNumber}`}
+                                            className="w-full max-w-[130px] p-1.5 rounded-lg border border-[#eee0d6] bg-white text-[11px]"
+                                          />
+                                        ) : (
+                                          <span className="text-[10px] text-[#5c3f42]">{studentPhone || '—'}</span>
+                                        )}
                                       </td>
                                       <td className="p-2.5">
                                         {!disabled ? (
@@ -7387,6 +7858,317 @@ export default function AdminSchoolDashboard({
           </div>
         </div>
       )}
+
+      {/* MODAL: ZERAR BANCO DE DADOS */}
+      {resetDbModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="reset-db-modal-title"
+          className="fixed inset-0 z-60 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto"
+        >
+          <div className="bg-white rounded-3xl max-w-lg w-full p-6 space-y-4 shadow-2xl border border-rose-200">
+            <div className="flex items-start justify-between gap-3 pb-3 border-b border-[#eee0d6]">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-rose-100 text-rose-600 flex items-center justify-center shrink-0">
+                  <Trash2 className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 id="reset-db-modal-title" className="font-bold text-sm text-[#211a14] font-['Quicksand']">
+                    Zerar Banco de Dados (Irreversível)
+                  </h3>
+                  <p className="text-[11px] text-[#5c3f42]">
+                    Selecione o alcance da limpeza e valide com a sua palavra-passe atual.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setResetDbModalOpen(false)}
+                className="p-1 text-[#8c6b6d] hover:text-[#211a14] cursor-pointer"
+                aria-label="Fechar"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleResetDatabase} className="space-y-4 text-xs">
+              <div className="space-y-2">
+                <span className="font-bold text-[#5c3f42] block">1. Escolha o que pretende apagar</span>
+
+                <label className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer ${
+                  resetDbScope === 'all_except_self' ? 'border-rose-400 bg-rose-50/70' : 'border-[#eee0d6] bg-[#fff8f5]'
+                }`}>
+                  <input
+                    type="radio"
+                    name="resetDbScope"
+                    value="all_except_self"
+                    checked={resetDbScope === 'all_except_self'}
+                    onChange={() => setResetDbScope('all_except_self')}
+                    className="mt-0.5 accent-rose-600"
+                  />
+                  <div>
+                    <p className="font-bold text-[#211a14]">Tudo exceto a minha conta atual (Recomendado)</p>
+                    <p className="text-[11px] text-[#5c3f42]">
+                      Apaga todas as turmas, crianças, encarregados, faturas, despesas, chamadas e equipa, mantendo apenas o seu acesso atual.
+                    </p>
+                  </div>
+                </label>
+
+                <label className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer ${
+                  resetDbScope === 'operational' ? 'border-rose-400 bg-rose-50/70' : 'border-[#eee0d6] bg-[#fff8f5]'
+                }`}>
+                  <input
+                    type="radio"
+                    name="resetDbScope"
+                    value="operational"
+                    checked={resetDbScope === 'operational'}
+                    onChange={() => setResetDbScope('operational')}
+                    className="mt-0.5 accent-rose-600"
+                  />
+                  <div>
+                    <p className="font-bold text-[#211a14]">Apenas dados operacionais e crianças</p>
+                    <p className="text-[11px] text-[#5c3f42]">
+                      Remove alunos, faturas, despesas, chamadas e circulares, mas mantém turmas (lotação volta a 0) e contas de utilizadores.
+                    </p>
+                  </div>
+                </label>
+
+                <label className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer ${
+                  resetDbScope === 'full_wipe' ? 'border-rose-400 bg-rose-50/70' : 'border-[#eee0d6] bg-[#fff8f5]'
+                }`}>
+                  <input
+                    type="radio"
+                    name="resetDbScope"
+                    value="full_wipe"
+                    checked={resetDbScope === 'full_wipe'}
+                    onChange={() => setResetDbScope('full_wipe')}
+                    className="mt-0.5 accent-rose-600"
+                  />
+                  <div>
+                    <p className="font-bold text-[#211a14]">Limpeza total (incluindo todos os utilizadores)</p>
+                    <p className="text-[11px] text-[#5c3f42]">
+                      Zera todas as tabelas sem exceção. A sua sessão será encerrada para criar uma nova conta inicial de Direcção Geral.
+                    </p>
+                  </div>
+                </label>
+              </div>
+
+              <div className="space-y-3">
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">
+                    2. Palavra-passe atual ({currentUser.email}) *
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    value={resetDbPassword}
+                    onChange={(e) => setResetDbPassword(e.target.value)}
+                    placeholder="Introduza a sua palavra-passe atual"
+                    className="w-full p-2.5 rounded-xl border border-[#eee0d6] bg-white"
+                  />
+                </div>
+
+                <div>
+                  <label className="font-bold text-[#5c3f42] block mb-1">
+                    3. Escreva <strong className="text-rose-600">ZERAR</strong> para confirmar *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={resetDbConfirmText}
+                    onChange={(e) => setResetDbConfirmText(e.target.value)}
+                    placeholder="ZERAR"
+                    className="w-full p-2.5 rounded-xl border border-rose-200 bg-rose-50/40 font-mono font-bold uppercase tracking-wider"
+                  />
+                </div>
+              </div>
+
+              {resetDbError && (
+                <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-[11px] font-semibold flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
+                  <span>{resetDbError}</span>
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#eee0d6]">
+                <button
+                  type="button"
+                  onClick={() => setResetDbModalOpen(false)}
+                  disabled={resettingDb}
+                  className="px-4 py-2 rounded-xl bg-[#faebe1] text-[#5c3f42] font-bold hover:bg-[#f4e6db] cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={
+                    resettingDb ||
+                    resetDbConfirmText.trim().toUpperCase() !== 'ZERAR' ||
+                    !resetDbPassword
+                  }
+                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>{resettingDb ? 'A zerar banco...' : 'Confirmar e Zerar Dados'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: ELIMINAR TURMA */}
+      {deleteClassTarget && (() => {
+        const affectedStudents = studentsList.filter(
+          (s) => s.classroom_id === deleteClassTarget.id || s.classroom_name === deleteClassTarget.name
+        );
+        const otherGroupedClasses = groupClassroomsByType<DbClassroom>(
+          classesList.filter((c) => c.id !== deleteClassTarget.id)
+        );
+        const hasOtherClasses = otherGroupedClasses.some((g) => g.items.length > 0);
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-class-modal-title"
+            className="fixed inset-0 z-60 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto"
+          >
+            <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl border border-rose-200">
+              <div className="flex items-start justify-between gap-3 pb-3 border-b border-[#eee0d6]">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-rose-100 text-rose-600 flex items-center justify-center shrink-0">
+                    <Trash2 className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h3 id="delete-class-modal-title" className="font-bold text-sm text-[#211a14] font-['Quicksand']">
+                      Eliminar Turma
+                    </h3>
+                    <p className="text-[11px] text-[#5c3f42]">
+                      {deleteClassTarget.name} · {deleteClassTarget.cycle}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDeleteClassTarget(null)}
+                  className="p-1 text-[#8c6b6d] hover:text-[#211a14] cursor-pointer"
+                  aria-label="Fechar"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <form onSubmit={handleDeleteClassroom} className="space-y-4 text-xs">
+                {affectedStudents.length === 0 ? (
+                  <p className="text-[#5c3f42] leading-relaxed">
+                    Tem a certeza de que pretende eliminar permanentemente a turma{' '}
+                    <strong className="text-[#211a14]">{deleteClassTarget.name}</strong>? Esta turma não tem crianças matriculadas no momento.
+                  </p>
+                ) : (
+                  <div className="space-y-3">
+                    <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-950 text-[11px] leading-relaxed">
+                      Esta turma tem <strong>{affectedStudents.length}</strong> criança
+                      {affectedStudents.length === 1 ? '' : 's'} matriculada
+                      {affectedStudents.length === 1 ? '' : 's'}. Escolha o destino antes de eliminar:
+                    </div>
+
+                    <label
+                      className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer ${
+                        deleteClassStudentMode === 'unassign'
+                          ? 'border-rose-400 bg-rose-50/70'
+                          : 'border-[#eee0d6] bg-[#fff8f5]'
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="deleteClassStudentMode"
+                        checked={deleteClassStudentMode === 'unassign'}
+                        onChange={() => setDeleteClassStudentMode('unassign')}
+                        className="mt-0.5 accent-rose-600"
+                      />
+                      <div>
+                        <p className="font-bold text-[#211a14]">Deixar alunos com turma "A definir"</p>
+                        <p className="text-[11px] text-[#5c3f42]">
+                          As fichas das crianças são preservadas e poderão ser associadas a outra turma mais tarde.
+                        </p>
+                      </div>
+                    </label>
+
+                    {hasOtherClasses && (
+                      <div
+                        className={`p-3 rounded-xl border space-y-2 ${
+                          deleteClassStudentMode === 'move'
+                            ? 'border-rose-400 bg-rose-50/70'
+                            : 'border-[#eee0d6] bg-[#fff8f5]'
+                        }`}
+                      >
+                        <label className="flex items-start gap-2.5 cursor-pointer">
+                          <input
+                            type="radio"
+                            name="deleteClassStudentMode"
+                            checked={deleteClassStudentMode === 'move'}
+                            onChange={() => setDeleteClassStudentMode('move')}
+                            className="mt-0.5 accent-rose-600"
+                          />
+                          <div>
+                            <p className="font-bold text-[#211a14]">Transferir alunos para outra turma</p>
+                            <p className="text-[11px] text-[#5c3f42]">
+                              Move todas as {affectedStudents.length} crianças para a turma selecionada abaixo.
+                            </p>
+                          </div>
+                        </label>
+
+                        {deleteClassStudentMode === 'move' && (
+                          <select
+                            value={deleteClassMoveTargetId}
+                            onChange={(e) => setDeleteClassMoveTargetId(e.target.value)}
+                            className="w-full p-2 rounded-xl border border-[#eee0d6] bg-white font-semibold text-[#211a14]"
+                          >
+                            {otherGroupedClasses.map((group) => (
+                              <optgroup key={group.label} label={group.label}>
+                                {group.items.map((c) => (
+                                  <option key={c.id} value={c.id}>
+                                    {c.name} ({c.enrolled}/{c.capacity})
+                                  </option>
+                                ))}
+                              </optgroup>
+                            ))}
+                          </select>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#eee0d6]">
+                  <button
+                    type="button"
+                    onClick={() => setDeleteClassTarget(null)}
+                    disabled={deletingClass}
+                    className="px-4 py-2 rounded-xl bg-[#faebe1] text-[#5c3f42] font-bold hover:bg-[#f4e6db] cursor-pointer"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={
+                      deletingClass ||
+                      (affectedStudents.length > 0 &&
+                        deleteClassStudentMode === 'move' &&
+                        !deleteClassMoveTargetId)
+                    }
+                    className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>{deletingClass ? 'A eliminar...' : 'Eliminar Turma'}</span>
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        );
+      })()}
 
       <BatchEnrollByClassModal
         open={batchStudentModalOpen}
